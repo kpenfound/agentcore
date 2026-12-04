@@ -153,6 +153,8 @@ type Policy struct {
 	// loopback it may be allowed to reach.
 	DaggerEngine string
 	HostServers  []HostServer
+	// MCPTools lists the exact tool names of a Dagger policy's single MCP server.
+	MCPTools []string
 }
 
 // NewPolicy checks grants on their own, the way every Enforcer does before
@@ -298,7 +300,17 @@ func (p Policy) clone() Policy {
 	p.Mounts, p.System = slices.Clone(p.Mounts), slices.Clone(p.System)
 	p.DeniedExecutables, p.Denied, p.Binds = slices.Clone(p.DeniedExecutables), slices.Clone(p.Denied), slices.Clone(p.Binds)
 	p.HostServers = slices.Clone(p.HostServers)
+	p.MCPTools = slices.Clone(p.MCPTools)
 	return p
+}
+
+// ExactMCPTools returns the tool names fixed for server, or nil when the
+// policy grants the server without a fixed tool list.
+func (p Policy) ExactMCPTools(server string) []string {
+	if slices.Contains(p.MCPServers, server) {
+		return slices.Clone(p.MCPTools)
+	}
+	return nil
 }
 
 // Allows reports whether the turn may be given a tool: a built-in one the
@@ -306,7 +318,14 @@ func (p Policy) clone() Policy {
 // "mcp__<server>__<tool>") the turn may have.
 func (p Policy) Allows(tool string) bool {
 	if server, ok := mcpServer(tool); ok {
-		return slices.Contains(p.MCPServers, server)
+		if !slices.Contains(p.MCPServers, server) {
+			return false
+		}
+		if p.MCPTools != nil {
+			name, specific := strings.CutPrefix(tool, "mcp__"+server+"__")
+			return !specific || slices.Contains(p.MCPTools, name)
+		}
+		return true
 	}
 	return tool != "" && (p.Tools == nil || slices.Contains(p.Tools, tool))
 }
@@ -491,6 +510,9 @@ func (s *session) Run(ctx context.Context, req Request) (*Result, error) {
 	s.mu.Unlock()
 	if released {
 		return nil, ErrReleased
+	}
+	if s.r.daggerMCP != nil {
+		return s.runDaggerMCP(ctx, req)
 	}
 	admitted, err := admit(s.r.held.policy, s.grants, req)
 	if err != nil {

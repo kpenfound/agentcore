@@ -106,7 +106,7 @@ func CodexMarker(prefix string) string {
 //
 // The runner's agent list is this one (agent.Agents), so an agent added
 // there is recognized here.
-var AgentExecutables = []string{"claude", "codex", "opencode", "pi"}
+var AgentExecutables = []string{"claude", "codex", "opencode", "pi", "dagger"}
 
 // Proc is a process that looks like an agent session.
 type Proc struct {
@@ -446,7 +446,7 @@ func isSessionProcess(argv []string, command string, markers ...Markers) bool {
 	engine := filepath.Base(Engine)
 	for i, a := range argv[:min(2, len(argv))] {
 		switch base := filepath.Base(a); {
-		case slices.Contains(AgentExecutables, base):
+		case isAgentExecutable(argv, i):
 			return true
 		case base == engine:
 			return strings.Contains(command, " --label "+markerSet(markers).Container+"=")
@@ -470,7 +470,7 @@ func isSessionProcess(argv []string, command string, markers ...Markers) bool {
 // is otherwise the cheapest thing that keeps a shell out.
 func isAgentCommand(argv []string) bool {
 	for i, a := range argv[:min(2, len(argv))] {
-		if slices.Contains(AgentExecutables, filepath.Base(a)) {
+		if isAgentExecutable(argv, i) {
 			return true
 		}
 		if i == 0 && strings.HasPrefix(a, "-") {
@@ -478,6 +478,14 @@ func isAgentCommand(argv []string) bool {
 		}
 	}
 	return false
+}
+
+func isAgentExecutable(argv []string, i int) bool {
+	base := filepath.Base(argv[i])
+	if base == "dagger" {
+		return i+1 < len(argv) && argv[i+1] == "session"
+	}
+	return slices.Contains(AgentExecutables, base)
 }
 
 // Find merges pid-file and ps results, de-duplicated by pid, for the factory

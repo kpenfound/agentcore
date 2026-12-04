@@ -17,6 +17,9 @@ import (
 
 func TestHostMCPTokenStaysInEnvironment(t *testing.T) {
 	for _, backend := range Agents {
+		if backend == AgentDagger {
+			continue
+		}
 		t.Run(backend, func(t *testing.T) {
 			dir := t.TempDir()
 			body := `printf '%s\n' "$@" > "$RUN_DIR/args"

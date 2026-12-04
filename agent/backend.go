@@ -85,6 +85,8 @@ type interruptibleStdinBackend interface {
 // sessionPaths are the files the runner writes for a session before the CLI
 // starts, which a backend's command line may refer to.
 type sessionPaths struct {
+	ctx          context.Context
+	daggerStage  string
 	dir          string
 	systemPrompt string
 	prompt       string
@@ -142,6 +144,8 @@ type streamEnd struct {
 	Model            string
 	// CostReported is whether the result event carried total_cost_usd at all.
 	CostReported bool
+	dagger       *daggerResult
+	daggerResult *daggerResult
 }
 
 // claudeBackend runs a session as `claude -p`.

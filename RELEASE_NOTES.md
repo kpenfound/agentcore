@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+`AgentDagger` runs native Dagger agents through `Runner.Run`. Leave `Sandbox`
+empty and use Dagger's provider configuration or set `Profile.Model` for the
+turn. A standalone turn can compose trusted expertise from a pinned Git
+workspace and apply a successful file changeset to its granted view.
+`NewDaggerMCP` prepares a held turn with an exact list of tools on one
+caller-owned MCP endpoint. It requires an engine with `LLM.withOnlyMcpTools`
+and gives the model no workspace mount or built-in tools.
+
 `Request.CallerMCP`, a `*CallerMCPServer{Name, URL, BearerToken}`, gives a
 `Runner.RunRestricted` turn one MCP server the caller already serves over
 streamable HTTP, for example an `mcphost` lease's endpoint. Before any agent
