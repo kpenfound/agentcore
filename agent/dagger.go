@@ -36,8 +36,11 @@ func validateDaggerProfile(p Profile) error {
 	if p.Sandbox != "" || p.Confine || p.SandboxImage != "" || p.SandboxCPUs != 0 || p.SandboxMemory != "" || len(p.SandboxDomains) != 0 || p.ContainerUseEnvironment != "" || p.Dagger != nil {
 		return fmt.Errorf("%w: Dagger agents do not take sandbox settings", ErrUnsupported)
 	}
-	if len(p.AllowedTools)+len(p.DisallowedTools)+len(p.MCP)+len(p.Skills)+len(p.PiPackages) != 0 || p.VCSAccess || p.Shell != "" || p.Effort != "" || p.MaxTurns != 0 {
+	if len(p.AllowedTools)+len(p.DisallowedTools)+len(p.Skills)+len(p.PiPackages) != 0 || p.VCSAccess || p.Shell != "" || p.Effort != "" || p.MaxTurns != 0 {
 		return fmt.Errorf("%w: Dagger agents take their capabilities from the selected expertise", ErrUnsupported)
+	}
+	if len(p.MCP) != 0 {
+		return validateDaggerMCP(p)
 	}
 	if role := p.DaggerRole; role != nil {
 		u, err := url.Parse(role.Repository)
@@ -67,26 +70,41 @@ func (r *Runner) verifyDaggerTurn(req Request, restricted bool) (*Turn, error) {
 		return nil, err
 	}
 	if restricted || r.held != nil || req.ResumeID != "" || req.HostMCP != nil || req.CallerMCP != nil || req.CostCapUSD != 0 || len(req.ContainerEnv)+len(req.VCSEnv)+len(req.VCSContainerEnv)+len(req.VCSContainerPath) != 0 {
-		return nil, fmt.Errorf("%w: Dagger agents support standalone turns without resume, MCP, VCS credentials or cost caps", ErrUnsupported)
+		return nil, fmt.Errorf("%w: Dagger agents do not support held turns, resume, runner-hosted MCP, VCS credentials or cost caps", ErrUnsupported)
 	}
 	turn, err := verifyCommon(req)
 	if err != nil {
 		return nil, err
 	}
-	if len(req.Grants.Tools) != 1 || req.Grants.Tools[0] != ToolsAll || req.Grants.VCS {
-		return nil, fmt.Errorf("%w: Dagger requires %q for the selected expertise and does not receive host VCS access", ErrUnsupported, ToolsAll)
+	tools, servers, _ := splitTools(req.Grants.Tools)
+	if len(tools) != 1 || tools[0] != ToolsAll || len(servers) != len(req.Profile.MCP) || req.Grants.VCS {
+		return nil, fmt.Errorf("%w: Dagger requires %q and grants for its configured MCP server, without host VCS", ErrUnsupported, ToolsAll)
 	}
 	if len(turn.Mounts) != 1 || turn.Mounts[0].Path != workDir(req) || daggerControlPath(turn.Mounts[0].Path) {
 		return nil, fmt.Errorf("%w: Dagger requires one mount at the workspace root", ErrUnsupported)
 	}
 	turn.Env = (HostBoundary{StripPrefix: r.EnvironmentPrefix}).env(req, turn)
+	if len(req.Profile.MCP) != 0 {
+		if err := verifyDaggerMCP(req, turn); err != nil {
+			return nil, err
+		}
+	}
+	for _, entry := range req.Profile.MCP {
+		turn.Env = slices.DeleteFunc(turn.Env, func(v string) bool {
+			return strings.HasPrefix(v, entry.BearerTokenEnv+"=")
+		})
+	}
 	return turn, nil
 }
 
 type daggerBackend struct{}
 
-func (daggerBackend) command(_ context.Context, r *Runner, b Backend, _ Request, _ sessionPaths) (string, []string, string, []envVar, error) {
-	return b.executable(r), []string{"session", "--skip-workspace-modules", "--progress=plain"}, "", nil, nil
+func (daggerBackend) command(_ context.Context, r *Runner, b Backend, req Request, _ sessionPaths) (string, []string, string, []envVar, error) {
+	args := []string{"session", "--skip-workspace-modules", "--progress=plain"}
+	if len(req.Profile.MCP) != 0 {
+		args = append(args, "--workspace", req.workDir())
+	}
+	return b.executable(r), args, "", nil, nil
 }
 
 func (daggerBackend) consume(*Runner, io.Reader, io.Writer, *costMeter) (*streamEnd, *RateLimit, error) {
@@ -168,26 +186,21 @@ func runDaggerAgent(ctx context.Context, req Request, handshake []byte) (*dagger
 }
 
 func (s daggerSession) spawn(ctx context.Context, req Request) (string, string, error) {
-	var base struct {
-		CurrentWorkspace struct {
-			ID       string
-			Snapshot struct{ ID string }
-		}
-	}
-	if err := s.query(ctx, `{currentWorkspace{id snapshot{id}}}`, nil, &base); err != nil {
-		return "", "", fmt.Errorf("snapshot Dagger workspace: %w", err)
-	}
-	workspace := base.CurrentWorkspace.Snapshot.ID
-	if workspace == "" || workspace == base.CurrentWorkspace.ID {
-		return "", "", fmt.Errorf("Dagger did not return a stable workspace snapshot")
+	workspace, err := s.workspace(ctx, len(req.Profile.MCP) != 0)
+	if err != nil {
+		return "", "", err
 	}
 	expertise, err := s.expertise(ctx, req.Profile.DaggerRole)
 	if err != nil {
 		return "", "", err
 	}
+	type spawnBranch struct{ WithSystemPrompt struct{ Spawn string } }
 	var started struct {
 		LLM struct {
-			WithWorkspace struct{ WithSystemPrompt struct{ Spawn string } }
+			WithWorkspace struct {
+				spawnBranch
+				WithMcpServer spawnBranch
+			}
 		}
 	}
 	system := req.SystemPrompt
@@ -195,15 +208,60 @@ func (s daggerSession) spawn(ctx context.Context, req Request) (string, string, 
 		encoded, _ := json.Marshal(req.ValidOutcomes)
 		system += "\nFor the workflow outcome, write " + daggerOutcome + ` at the workspace root as JSON with "status" and optional "note". Allowed statuses: ` + string(encoded)
 	}
-	if err := s.query(ctx, `query($workspace:ID!,$model:String!,$system:String!,$expertise:[ID!]!){llm(model:$model){withWorkspace(workspace:$workspace){withSystemPrompt(prompt:$system){spawn(expertise:$expertise)}}}}`,
-		map[string]any{"workspace": workspace, "model": req.Profile.Model, "system": system, "expertise": expertise}, &started); err != nil {
+	const prefix = `query($workspace:ID!,$model:String!,$system:String!,$expertise:[ID!]!`
+	const seed = `llm(model:$model){withWorkspace(workspace:$workspace){`
+	const spawn = `withSystemPrompt(prompt:$system){spawn(expertise:$expertise)}`
+	query := prefix + `){` + seed + spawn + `}}}`
+	vars := map[string]any{"workspace": workspace, "model": req.Profile.Model, "system": system, "expertise": expertise}
+	for name, entry := range req.Profile.MCP {
+		service, err := s.mcpService(ctx, entry, req.Env[entry.BearerTokenEnv])
+		if err != nil {
+			return "", "", err
+		}
+		query = prefix + `,$name:String!,$service:ID!){` + seed + `withMcpServer(name:$name,service:$service){` + spawn + `}}}}`
+		vars["name"], vars["service"] = name, service
+	}
+	if err := s.query(ctx, query, vars, &started); err != nil {
 		return "", "", fmt.Errorf("spawn Dagger agent: %w", err)
 	}
-	id := started.LLM.WithWorkspace.WithSystemPrompt.Spawn
+	branch := started.LLM.WithWorkspace.spawnBranch
+	if len(req.Profile.MCP) != 0 {
+		branch = started.LLM.WithWorkspace.WithMcpServer
+	}
+	id := branch.WithSystemPrompt.Spawn
 	if id == "" {
 		return "", "", fmt.Errorf("Dagger did not return an agent handle")
 	}
 	return id, workspace, nil
+}
+
+func (s daggerSession) workspace(ctx context.Context, brokered bool) (string, error) {
+	if brokered {
+		var data struct {
+			Directory struct{ AsWorkspace struct{ ID string } }
+		}
+		if err := s.query(ctx, `{directory{asWorkspace{id}}}`, nil, &data); err != nil {
+			return "", fmt.Errorf("create empty Dagger workspace: %w", err)
+		}
+		if data.Directory.AsWorkspace.ID == "" {
+			return "", fmt.Errorf("Dagger did not return an empty workspace ID")
+		}
+		return data.Directory.AsWorkspace.ID, nil
+	}
+	var data struct {
+		CurrentWorkspace struct {
+			ID       string
+			Snapshot struct{ ID string }
+		}
+	}
+	if err := s.query(ctx, `{currentWorkspace{id snapshot{id}}}`, nil, &data); err != nil {
+		return "", fmt.Errorf("snapshot Dagger workspace: %w", err)
+	}
+	id := data.CurrentWorkspace.Snapshot.ID
+	if id == "" || id == data.CurrentWorkspace.ID {
+		return "", fmt.Errorf("Dagger did not return a stable workspace snapshot")
+	}
+	return id, nil
 }
 
 func (s daggerSession) runTurn(ctx context.Context, id, prompt, workspace string) (*daggerResult, error) {
