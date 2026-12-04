@@ -19,6 +19,7 @@ const (
 	AgentCodex       = "codex"
 	AgentOpenCode    = "opencode"
 	AgentPi          = "pi"
+	AgentDagger      = "dagger"
 	SandboxNone      = "none"
 	SandboxClaude    = "claude"
 	SandboxContainer = "container"
@@ -48,6 +49,8 @@ type Profile struct {
 	Name  string
 	Agent string
 	Model string
+	// DaggerRole selects the trusted expertise for an AgentDagger turn.
+	DaggerRole *DaggerRole
 	// Fallback is the profile a caller runs the session on instead when
 	// this one has no capacity (ops.SelectProfile), agent included, and it
 	// may have a fallback of its own. The claude backend also passes a
@@ -102,6 +105,12 @@ type Profile struct {
 
 // Validate rejects modes that would silently run without the requested box.
 func (p Profile) Validate() error {
+	if p.Agent == AgentDagger {
+		return validateDaggerProfile(p)
+	}
+	if p.DaggerRole != nil {
+		return fmt.Errorf("DaggerRole requires agent %q", AgentDagger)
+	}
 	if p.Sandbox != "" && !slices.Contains(Sandboxes, p.Sandbox) {
 		return fmt.Errorf("sandbox %q is not implemented (agent can run %s)", p.Sandbox, strings.Join(Sandboxes, ", "))
 	}

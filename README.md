@@ -72,6 +72,80 @@ The caller also supplies:
   | pi       | each assistant `message_end`'s cost, summed | after the response that reaches the cap    |
   | codex    | none (tokens only)                          | never: an unknown cost never reaches a cap |
 
+### Run a Dagger agent
+
+Use Dagger v1.0.0-beta.30 with its matching engine. Configure the provider with
+`dagger agent` and `/setup`. Dagger owns credentials, including subscription
+login and refresh. Set `Profile.Model` to choose a model for the turn, or leave
+it empty to use Dagger's default. `Runner.DaggerBin` overrides the `dagger`
+executable.
+
+```go
+profile := agent.Profile{
+    Name:  "editor",
+    Agent: agent.AgentDagger,
+    DaggerRole: &agent.DaggerRole{
+        Repository: "https://github.com/vito/agents",
+        Commit:     "f40d418d5c7eb6d7c085d7ec9f68a9e50aebcd57",
+        Expertise:  "dag://editor/agent",
+    },
+}
+req := agent.Request{
+    Name:          "edit-example",
+    Profile:       profile,
+    Workspace:     vcs.Directory(checkout),
+    Prompt:        "Update the documentation example to match the public API.",
+    ValidOutcomes: []string{"done", "blocked"},
+    Grants: &agent.Grants{
+        Env:    []string{"PATH", "HOME", "XDG_CONFIG_HOME", "XDG_RUNTIME_DIR"},
+        Tools:  []string{agent.ToolsAll},
+        Mounts: []agent.Mount{{Path: checkout, Access: agent.ReadWrite}},
+    },
+}
+res, err := runner.Run(ctx, req)
+```
+
+Leave `Sandbox` empty. Grant only the workspace root, by absolute path.
+For a Git worktree root, the snapshot includes regular tracked files and
+unignored untracked files. For a plain directory, it includes regular files
+under that directory, without interpreting ignore rules. Neither snapshot
+includes VCS metadata or Dagger configuration. A
+successful turn can return file additions, edits, and deletions to a
+`ReadWrite` workspace. `ReadOnly` rejects a nonempty changeset. A patch that
+conflicts with the checkout fails the turn. The runner does not export commits
+or copy changes back on model failure, timeout, or cancellation before
+write-back.
+
+`DaggerRole` selects one expertise artifact from a trusted, pinned Git
+workspace. Omit it for a connection check without custom expertise.
+`ToolsAll` authorizes the selected role's tools. Review the role and its
+module dependencies before granting it: the role can have network or module
+installation tools and can use credentials configured for those tools in
+Dagger. The task checkout does not supply its own roles. Add any CLI settings
+needed for your installation to `Grants.Env`, for example `DAGGER_CONFIG` for a
+custom config location. This allowlist is for the CLI, not a container bind.
+
+`Result.Model` and `Result.Provider` report what Dagger used. The session
+transcript contains Dagger's conversation. A role that can edit the workspace
+can report an outcome by writing `.agentcore-outcome.json` with `status` and
+an optional `note`. The runner validates and stores it in the session
+directory, not in the checkout. Standalone Dagger turns do not accept resume
+IDs, `RunRestricted`, MCP, runner-managed skills, host VCS access, or dollar
+cost caps.
+
+Use `agent.NewDaggerMCP(runner, server, names)` for a held turn with exactly
+one caller-owned, bearer-authenticated HTTP MCP endpoint on `127.0.0.1`.
+Grant `mcp__<server>` as the only tool grant. The `names` list fixes which of
+the server's tools the model may call; the policy reports it as `MCPTools`.
+The engine receives no workspace, native tools, or expertise. The caller's
+MCP server mediates file access and workflow side effects. The caller owns
+the server's lifetime and is responsible for making its tool effects match
+the view grants. The endpoint and credential are fixed when the enforcer
+is built, not taken from the request. The engine must expose
+`LLM.withOnlyMcpTools`; `Runner.CheckDaggerMCP` checks before preparation
+without sending a prompt or opening an MCP connection.
+### Run a restricted agent
+
 `agent.Runner.RunRestricted` is the smaller entry point for a read-only
 analysis turn. It accepts the same `Request` and uses the same backend command
 builders, stream parsers, timeout and process-group lifecycle as `Run`, but it

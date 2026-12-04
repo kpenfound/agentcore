@@ -119,6 +119,8 @@ type Result struct {
 	ClaudeID     string  `json:"claude_session_id,omitempty"`
 	Agent        string  `json:"agent,omitempty"`
 	ResultText   string  `json:"result_text,omitempty"`
+	Model        string  `json:"model,omitempty"`
+	Provider     string  `json:"provider,omitempty"`
 	IsError      bool    `json:"is_error"`
 	ErrorSubtype string  `json:"error_subtype,omitempty"`
 	NumTurns     int     `json:"num_turns"`
@@ -221,6 +223,9 @@ type Runner struct {
 	// PiBin is the pi executable, run for a role whose agent is pi.
 	// Default "pi".
 	PiBin string
+	// DaggerBin overrides the Dagger CLI for AgentDagger sessions.
+	DaggerBin string
+	daggerMCP *daggerMCPBinding
 	// DockerBin is the container engine a container session is run with,
 	// and the one a SandboxSbx session's docker-container Dagger engine is
 	// reached through (Dagger.Engine). Default ContainerEngine.
@@ -311,8 +316,10 @@ func (r *Runner) runTurn(ctx context.Context, req Request, kind turnKind) (*Resu
 	// A tool grant the backend cannot hold the turn to is refused first,
 	// with the remedy, ahead of the profile's own consistency: opencode in
 	// Claude Code's sandbox is both.
-	if err := checkBuiltinTools(req, restricted); err != nil {
-		return nil, fmt.Errorf("%s: %w", req.Profile.Name, err)
+	if r.daggerMCP == nil {
+		if err := checkBuiltinTools(req, restricted); err != nil {
+			return nil, fmt.Errorf("%s: %w", req.Profile.Name, err)
+		}
 	}
 	if err := req.Profile.Validate(); err != nil {
 		return nil, fmt.Errorf("%s: %w", req.Profile.Name, err)
@@ -449,6 +456,16 @@ func (r *Runner) runTurn(ctx context.Context, req Request, kind turnKind) (*Resu
 
 	cmd := exec.CommandContext(runCtx, bin, args...)
 	cmd.Dir = req.workDir()
+	paths.ctx = runCtx
+	if be.Name == AgentDagger {
+		stage, err := r.daggerWorkingDir(runCtx, turn)
+		if err != nil {
+			return nil, err
+		}
+		defer os.RemoveAll(stage)
+		paths.daggerStage = stage
+		cmd.Dir = stage
+	}
 	// A backend that implements stdinBackend converses over stdin rather
 	// than being given a single bounded write: it is handed a pipe it
 	// writes to and closes itself, on every placement (container.go and
@@ -607,7 +624,7 @@ func (r *Runner) runTurn(ctx context.Context, req Request, kind turnKind) (*Resu
 		res.IsError = true
 		res.ExitCode = -1
 		res.ErrorSubtype = "timeout"
-	case runCtx.Err() == context.Canceled && waitErr != nil && !stoppedForCost:
+	case runCtx.Err() == context.Canceled && (waitErr != nil || be.Name == AgentDagger) && !stoppedForCost:
 		// The caller cancelled the session — a hard stop, or an
 		// interrupt around a run outside the loop — and the process group
 		// was killed before it finished. No result file is written: its
@@ -657,6 +674,15 @@ func (r *Runner) runTurn(ctx context.Context, req Request, kind turnKind) (*Resu
 		}
 	}
 
+	if final != nil && final.dagger != nil {
+		res.Model, res.Provider = final.dagger.Model, final.dagger.Provider
+	}
+	if final != nil && final.dagger != nil && !res.IsError && r.daggerMCP == nil {
+		if err := applyDaggerResult(runCtx, req, paths, final.dagger); err != nil {
+			res.IsError, res.ErrorSubtype = true, "dagger_result"
+			res.Diagnostics = append(res.Diagnostics, err.Error())
+		}
+	}
 	o, ok, err := ReadOutcome(sessionDir)
 	if err != nil {
 		r.Logger.Warn("outcome unreadable", "session", req.Name, "err", err)

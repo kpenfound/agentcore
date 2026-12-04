@@ -708,12 +708,10 @@ func TestDaggerProfileValidation(t *testing.T) {
 			t.Errorf("%s: error %v does not name the address %q", tc.name, err, tc.p.Dagger.Engine)
 		}
 	}
-	// Every agent but pi, which sbx has no template for: Validate
-	// refuses pi in sbx for that reason.
 	for _, a := range Agents {
-		if a == AgentPi {
+		if a == AgentPi || a == AgentDagger {
 			if SbxTemplates[a] != "" {
-				t.Errorf("agent pi has an sbx template %q, and the pi sandbox rules say it has none", SbxTemplates[a])
+				t.Errorf("agent %s has an sbx template %q but does not use sbx", a, SbxTemplates[a])
 			}
 			continue
 		}

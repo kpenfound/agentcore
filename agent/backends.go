@@ -265,6 +265,15 @@ var Backends = []Backend{
 		bin:           func(r *Runner) string { return r.PiBin },
 		impl:          piBackend{},
 	},
+	{
+		Name:          AgentDagger,
+		Credentials:   []string{},
+		ProviderEnv:   []string{},
+		Restricted:    &RestrictedCapabilities{},
+		WritableTools: supportNowhere(fmt.Sprintf("grant %q for the selected Dagger role", ToolsAll)),
+		bin:           func(r *Runner) string { return r.DaggerBin },
+		impl:          daggerBackend{},
+	},
 }
 
 // backendFor selects the requested backend's descriptor. An empty name

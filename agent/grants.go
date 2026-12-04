@@ -360,7 +360,7 @@ func verifyCommonFor(req Request, restricted bool) (*Turn, error) {
 		}
 	}
 
-	if turn.Mounts, err = resolveMounts(g, turn.VCS, p.Sandbox); err != nil {
+	if turn.Mounts, err = resolveMounts(g, turn.VCS || p.Agent == AgentDagger, p.Sandbox); err != nil {
 		return nil, err
 	}
 	dir := req.workDir()
@@ -699,6 +699,12 @@ func (r *Runner) Verify(req Request) (*Turn, error) {
 }
 
 func (r *Runner) verify(req Request, restricted bool) (*Turn, error) {
+	if req.Profile.Agent == AgentDagger {
+		if r.daggerMCP != nil {
+			return r.verifyDaggerMCP(req, restricted)
+		}
+		return r.verifyDaggerTurn(req, restricted)
+	}
 	if restricted {
 		b := HostBoundary{StripPrefix: r.EnvironmentPrefix, Confiner: r.Confiner, SystemPaths: r.SystemPaths, SessionsDir: r.SessionsDir}
 		turn, err := b.verify(req, true)
