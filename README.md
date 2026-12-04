@@ -129,14 +129,36 @@ custom config location. This allowlist is for the CLI, not a container bind.
 transcript contains Dagger's conversation. A role that can edit the workspace
 can report an outcome by writing `.agentcore-outcome.json` with `status` and
 an optional `note`. The runner validates and stores it in the session
-directory, not in the checkout. Standalone Dagger turns do not accept resume
-IDs, `RunRestricted`, MCP, runner-managed skills, host VCS access, or dollar
-cost caps.
+directory, not in the checkout. Dagger turns do not accept resume IDs,
+`RunRestricted`, runner-managed skills, host VCS access, or dollar cost caps.
 
-Stock Dagger exposes built-in tools even with workspace modules disabled.
-Attaching an MCP server does not restrict the conversation to that server's
-tools. Use standalone Dagger turns only when you trust the tool set; they do
-not replace an enforcer that must hold an exact tool list.
+### Broker a Dagger turn through MCP
+
+Stock Dagger includes built-in tools even with workspace modules disabled.
+A brokered turn leaves those tools available but gives the conversation an
+empty workspace. It receives one caller-hosted, bearer-authenticated
+streamable HTTP MCP server through a Dagger stdio service. The caller owns
+the endpoint's authorization and lifetime, and reports outcomes through its
+tools. Do not supply `ValidOutcomes` or `DaggerRole` for this turn.
+
+- Give the caller's empty directory as `Workspace` and its sole `ReadOnly`
+  mount. Grant `ToolsAll` and `mcp__review` for an MCP server named `review`.
+- Set `Profile.MCP["review"]` to `MCPEntry{Type: "http", URL: endpoint.URL,
+  BearerTokenEnv: "TURN_TOKEN"}` and `Request.Env["TURN_TOKEN"]` to the
+  per-turn token. Grant the variable name. The runner puts the token in a
+  Dagger secret for the bridge, not the Dagger CLI environment.
+- Allow `DAGGER_CONFIG` and `agent.EnvDaggerRunnerHost`. Point them at the
+  operator's Dagger config and dedicated engine. The broker must be reachable
+  from that engine. Keep project checkouts, VCS credentials, and unrelated
+  services outside the engine and its network.
+
+The config must set `[host_policy] version = 1` and give the empty directory
+as the only `[host_policy.files] read` path. It may allow the `llmconfig`
+secret provider for Dagger-managed authentication, but must not allow registry
+or Git credentials. The caller must keep the config and workspace under its
+control. A policy with no host socket access cannot use Dagger's local model
+tunnel. This mode does not enforce an exact list of built-in tools or isolate
+the engine's network.
 
 ### Run a restricted agent
 
