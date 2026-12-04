@@ -74,7 +74,7 @@ The caller also supplies:
 
 ### Run a Dagger agent
 
-Use Dagger v1.0.0-beta.30 with its matching engine. Configure the provider with
+Use Dagger v1.0.0-beta.31 with its matching engine. Configure the provider with
 `dagger agent` and `/setup`. Dagger owns credentials, including subscription
 login and refresh. Set `Profile.Model` to choose a model for the turn, or leave
 it empty to use Dagger's default. `Runner.DaggerBin` overrides the `dagger`
@@ -133,17 +133,11 @@ directory, not in the checkout. Standalone Dagger turns do not accept resume
 IDs, `RunRestricted`, MCP, runner-managed skills, host VCS access, or dollar
 cost caps.
 
-Use `agent.NewDaggerMCP(runner, server, names)` for a held turn with exactly
-one caller-owned, bearer-authenticated HTTP MCP endpoint on `127.0.0.1`.
-Grant `mcp__<server>` as the only tool grant. The `names` list fixes which of
-the server's tools the model may call; the policy reports it as `MCPTools`.
-The engine receives no workspace, native tools, or expertise. The caller's
-MCP server mediates file access and workflow side effects. The caller owns
-the server's lifetime and is responsible for making its tool effects match
-the view grants. The endpoint and credential are fixed when the enforcer
-is built, not taken from the request. The engine must expose
-`LLM.withOnlyMcpTools`; `Runner.CheckDaggerMCP` checks before preparation
-without sending a prompt or opening an MCP connection.
+Stock Dagger exposes built-in tools even with workspace modules disabled.
+Attaching an MCP server does not restrict the conversation to that server's
+tools. Use standalone Dagger turns only when you trust the tool set; they do
+not replace an enforcer that must hold an exact tool list.
+
 ### Run a restricted agent
 
 `agent.Runner.RunRestricted` is the smaller entry point for a read-only

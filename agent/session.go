@@ -225,7 +225,6 @@ type Runner struct {
 	PiBin string
 	// DaggerBin overrides the Dagger CLI for AgentDagger sessions.
 	DaggerBin string
-	daggerMCP *daggerMCPBinding
 	// DockerBin is the container engine a container session is run with,
 	// and the one a SandboxSbx session's docker-container Dagger engine is
 	// reached through (Dagger.Engine). Default ContainerEngine.
@@ -316,10 +315,8 @@ func (r *Runner) runTurn(ctx context.Context, req Request, kind turnKind) (*Resu
 	// A tool grant the backend cannot hold the turn to is refused first,
 	// with the remedy, ahead of the profile's own consistency: opencode in
 	// Claude Code's sandbox is both.
-	if r.daggerMCP == nil {
-		if err := checkBuiltinTools(req, restricted); err != nil {
-			return nil, fmt.Errorf("%s: %w", req.Profile.Name, err)
-		}
+	if err := checkBuiltinTools(req, restricted); err != nil {
+		return nil, fmt.Errorf("%s: %w", req.Profile.Name, err)
 	}
 	if err := req.Profile.Validate(); err != nil {
 		return nil, fmt.Errorf("%s: %w", req.Profile.Name, err)
@@ -458,7 +455,7 @@ func (r *Runner) runTurn(ctx context.Context, req Request, kind turnKind) (*Resu
 	cmd.Dir = req.workDir()
 	paths.ctx = runCtx
 	if be.Name == AgentDagger {
-		stage, err := r.daggerWorkingDir(runCtx, turn)
+		stage, err := stageDaggerWorkspace(runCtx, turn.Mounts[0].Path)
 		if err != nil {
 			return nil, err
 		}
@@ -677,7 +674,7 @@ func (r *Runner) runTurn(ctx context.Context, req Request, kind turnKind) (*Resu
 	if final != nil && final.dagger != nil {
 		res.Model, res.Provider = final.dagger.Model, final.dagger.Provider
 	}
-	if final != nil && final.dagger != nil && !res.IsError && r.daggerMCP == nil {
+	if final != nil && final.dagger != nil && !res.IsError {
 		if err := applyDaggerResult(runCtx, req, paths, final.dagger); err != nil {
 			res.IsError, res.ErrorSubtype = true, "dagger_result"
 			res.Diagnostics = append(res.Diagnostics, err.Error())

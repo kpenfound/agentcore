@@ -700,9 +700,6 @@ func (r *Runner) Verify(req Request) (*Turn, error) {
 
 func (r *Runner) verify(req Request, restricted bool) (*Turn, error) {
 	if req.Profile.Agent == AgentDagger {
-		if r.daggerMCP != nil {
-			return r.verifyDaggerMCP(req, restricted)
-		}
 		return r.verifyDaggerTurn(req, restricted)
 	}
 	if restricted {

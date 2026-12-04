@@ -62,25 +62,12 @@ func daggerRoleModule(link string) (string, error) {
 	return "", fmt.Errorf("DaggerRole requires a module-qualified DAG expertise link")
 }
 
-func checkDaggerRequest(req Request, restricted bool) error {
-	if req.Grants == nil {
-		return ErrNoGrants
-	}
-	if err := req.Profile.Validate(); err != nil {
-		return err
-	}
-	if restricted || req.ResumeID != "" || req.HostMCP != nil || req.CallerMCP != nil || req.CostCapUSD != 0 || len(req.ContainerEnv)+len(req.VCSEnv)+len(req.VCSContainerEnv)+len(req.VCSContainerPath) != 0 {
-		return fmt.Errorf("%w: Dagger agents do not take resume IDs, ad hoc MCP, VCS credentials or cost caps", ErrUnsupported)
-	}
-	return nil
-}
-
 func (r *Runner) verifyDaggerTurn(req Request, restricted bool) (*Turn, error) {
-	if r.held != nil {
-		return nil, fmt.Errorf("%w: Dagger requires its own enforcer", ErrUnsupported)
-	}
-	if err := checkDaggerRequest(req, restricted); err != nil {
+	if err := req.Profile.Validate(); err != nil {
 		return nil, err
+	}
+	if restricted || r.held != nil || req.ResumeID != "" || req.HostMCP != nil || req.CallerMCP != nil || req.CostCapUSD != 0 || len(req.ContainerEnv)+len(req.VCSEnv)+len(req.VCSContainerEnv)+len(req.VCSContainerPath) != 0 {
+		return nil, fmt.Errorf("%w: Dagger agents support standalone turns without resume, MCP, VCS credentials or cost caps", ErrUnsupported)
 	}
 	turn, err := verifyCommon(req)
 	if err != nil {
@@ -106,14 +93,14 @@ func (daggerBackend) consume(*Runner, io.Reader, io.Writer, *costMeter) (*stream
 	return nil, nil, fmt.Errorf("Dagger requires the session handshake")
 }
 
-func (daggerBackend) consumeStdin(runner *Runner, req Request, paths sessionPaths, stdin io.WriteCloser, stdout io.Reader, transcript io.Writer, _ *costMeter) (*streamEnd, *RateLimit, error) {
+func (daggerBackend) consumeStdin(_ *Runner, req Request, paths sessionPaths, stdin io.WriteCloser, stdout io.Reader, transcript io.Writer, _ *costMeter) (*streamEnd, *RateLimit, error) {
 	defer stdin.Close()
 	r := bufio.NewReaderSize(stdout, 4096)
 	line, err := r.ReadSlice('\n')
 	if err != nil {
 		return nil, nil, fmt.Errorf("read Dagger session handshake: %w", err)
 	}
-	result, err := runDaggerAgent(paths.ctx, req, line, runner.daggerMCP)
+	result, err := runDaggerAgent(paths.ctx, req, line)
 	if err != nil {
 		return &streamEnd{Result: err.Error(), IsError: true, Subtype: "dagger_turn"}, nil, err
 	}
@@ -168,23 +155,19 @@ type daggerResult struct {
 	Outcome                            *Outcome
 }
 
-func runDaggerAgent(ctx context.Context, req Request, handshake []byte, scope *daggerMCPBinding) (*daggerResult, error) {
+func runDaggerAgent(ctx context.Context, req Request, handshake []byte) (*daggerResult, error) {
 	var s daggerSession
 	if err := json.Unmarshal(handshake, &s); err != nil || s.Port < 1 || s.Port > 65535 || s.Token == "" {
 		return nil, fmt.Errorf("invalid Dagger session handshake")
 	}
-	id, workspace, err := s.spawn(ctx, req, scope)
+	id, workspace, err := s.spawn(ctx, req)
 	if err != nil {
 		return nil, err
 	}
 	return s.runTurn(ctx, id, req.Prompt, workspace)
 }
 
-func (s daggerSession) spawn(ctx context.Context, req Request, scope *daggerMCPBinding) (string, string, error) {
-	if scope != nil {
-		id, err := s.spawnScoped(ctx, req, scope)
-		return id, "", err
-	}
+func (s daggerSession) spawn(ctx context.Context, req Request) (string, string, error) {
 	var base struct {
 		CurrentWorkspace struct {
 			ID       string
@@ -240,9 +223,6 @@ func (s daggerSession) runTurn(ctx context.Context, id, prompt, workspace string
 	}
 	if settled.Node.State != "IDLE" {
 		return nil, fmt.Errorf("Dagger agent settled in %q: %s", settled.Node.State, settled.Node.Error)
-	}
-	if workspace == "" {
-		return s.scopedResult(ctx, id)
 	}
 	return s.collectResult(ctx, id, workspace)
 }
