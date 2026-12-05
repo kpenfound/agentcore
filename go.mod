@@ -5,6 +5,7 @@ go 1.25.0
 require (
 	github.com/google/jsonschema-go v0.4.3
 	github.com/modelcontextprotocol/go-sdk v1.7.0
+	github.com/pelletier/go-toml v1.9.5
 	golang.org/x/sys v0.41.0
 )
 

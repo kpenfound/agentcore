@@ -454,7 +454,7 @@ func (r *Runner) runTurn(ctx context.Context, req Request, kind turnKind) (*Resu
 	cmd := exec.CommandContext(runCtx, bin, args...)
 	cmd.Dir = req.workDir()
 	paths.ctx = runCtx
-	if be.Name == AgentDagger {
+	if be.Name == AgentDagger && len(req.Profile.MCP) == 0 {
 		stage, err := stageDaggerWorkspace(runCtx, turn.Mounts[0].Path)
 		if err != nil {
 			return nil, err

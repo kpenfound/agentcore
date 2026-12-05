@@ -177,6 +177,64 @@ func TestDaggerRejectsUnsupportedCapabilitiesBeforeLaunch(t *testing.T) {
 	}
 }
 
+func TestDaggerAttachesOnlyTheGrantedBroker(t *testing.T) {
+	req := daggerBrokerRequest(t)
+	r := daggerTestRunner(t, req, "IDLE", "", nil)
+	result, err := r.Run(t.Context(), req)
+	if err != nil || result.ResultText != "finished" {
+		t.Fatalf("brokered turn: %+v, %v", result, err)
+	}
+}
+
+func TestDaggerBrokerDoesNotReceiveTheTaskCheckout(t *testing.T) {
+	for name, change := range map[string]func(*testing.T, *Request){
+		"workspace files": func(t *testing.T, req *Request) {
+			if err := os.WriteFile(filepath.Join(req.workDir(), "project.txt"), []byte("private"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"workspace write grant": func(_ *testing.T, req *Request) { req.Grants.Mounts[0].Access = ReadWrite },
+		"ungranted broker":      func(_ *testing.T, req *Request) { req.Grants.Tools = []string{ToolsAll} },
+		"missing bearer":        func(_ *testing.T, req *Request) { delete(req.Env, "TURN_BEARER") },
+		"broader host policy": func(t *testing.T, req *Request) {
+			f, err := os.OpenFile(req.Env["DAGGER_CONFIG"], os.O_WRONLY|os.O_APPEND, 0o600)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = io.WriteString(f, "[host_policy.secrets]\nproviders = [\"env\"]\n")
+			if err = errors.Join(err, f.Close()); err != nil {
+				t.Fatal(err)
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			req := daggerBrokerRequest(t)
+			change(t, &req)
+			if _, err := (&Runner{}).Verify(req); !errors.Is(err, ErrUnsupported) && !errors.Is(err, ErrNotGranted) {
+				t.Fatalf("verify: %v", err)
+			}
+		})
+	}
+}
+
+func daggerBrokerRequest(t *testing.T) Request {
+	t.Helper()
+	dir := t.TempDir()
+	config := filepath.Join(t.TempDir(), "dagger.toml")
+	policy := fmt.Sprintf("[host_policy]\nversion = 1\n[host_policy.files]\nread = [%q]\n", dir)
+	if err := os.WriteFile(config, []byte(policy), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return Request{
+		Name: "dagger-review", SessionDir: t.TempDir(), Workspace: vcs.Directory(dir),
+		Prompt: "read the review material", SystemPrompt: "use the review tools",
+		Profile: Profile{Agent: AgentDagger, Model: "test-model", Timeout: 15 * time.Second,
+			MCP: map[string]MCPEntry{"review": {Type: "http", URL: "http://broker.invalid/mcp", BearerTokenEnv: "TURN_BEARER"}}},
+		Env:    map[string]string{"TURN_BEARER": "fixture-token", "DAGGER_CONFIG": config, EnvDaggerRunnerHost: "container+podman://review-fixture"},
+		Grants: &Grants{Env: []string{"TURN_BEARER", "DAGGER_CONFIG", EnvDaggerRunnerHost}, Tools: []string{ToolsAll, "mcp__review"}, Mounts: []Mount{{Path: dir, Access: ReadOnly}}},
+	}
+}
+
 func daggerTestRequest(t *testing.T) Request {
 	t.Helper()
 	dir := t.TempDir()
@@ -216,6 +274,8 @@ func daggerTestRunner(t *testing.T, req Request, state, patch string, waiting ch
 		v := input.Variables
 		var data string
 		switch q := input.Query; {
+		case strings.Contains(q, "directory{asWorkspace{"):
+			data = `{"directory":{"asWorkspace":{"id":"empty-workspace"}}}`
 		case strings.Contains(q, "currentWorkspace"):
 			data = `{"currentWorkspace":{"snapshot":{"id":"workspace"}}}`
 		case strings.Contains(q, "commitSha"):
@@ -228,6 +288,21 @@ func daggerTestRunner(t *testing.T, req Request, state, patch string, waiting ch
 				t.Errorf("role selection: %v", v)
 			}
 			data = `{"node":{"asWorkspace":{"artifacts":{"filterUri":{"asExpertise":[{"id":"expertise"}]}}}}}`
+		case strings.Contains(q, "setSecret("):
+			if v["token"] != req.Env["TURN_BEARER"] {
+				t.Error("missing turn credential")
+			}
+			data = `{"setSecret":{"id":"credential"}}`
+		case strings.Contains(q, "asService{"):
+			if v["endpoint"] != req.Profile.MCP["review"].URL || v["credential"] != "credential" || v["image"] != daggerMCPImage {
+				t.Error("incorrect MCP bridge configuration")
+			}
+			data = `{"next":{"next":{"next":{"next":{"next":{"next":{"next":{"id":"broker"}}}}}}}}`
+		case strings.Contains(q, "spawn(") && len(req.Profile.MCP) != 0:
+			if !strings.Contains(q, "withMcpServer(") || v["name"] != "review" || v["service"] != "broker" || v["workspace"] != "empty-workspace" {
+				t.Error("agent did not attach the granted broker")
+			}
+			data = `{"llm":{"withWorkspace":{"withMcpServer":{"withSystemPrompt":{"spawn":"agent"}}}}}`
 		case strings.Contains(q, "spawn("):
 			roles, _ := v["expertise"].([]any)
 			system, _ := v["system"].(string)
@@ -251,7 +326,11 @@ func daggerTestRunner(t *testing.T, req Request, state, patch string, waiting ch
 			data = fmt.Sprintf(`{"node":{"state":%q,"error":"fixture failure"}}`, state)
 		case strings.Contains(q, "asPatch"):
 			change, _ := json.Marshal(patch)
-			data = `{"node":{"snapshot":{"id":"finished-snapshot","model":"test-model","provider":"local","lastReply":"finished","transcript":"called edit","workspace":{"glob":[".agentcore-outcome.json"],"changes":{"filter":{"asPatch":{"contents":` + string(change) + `}}}}}}}`
+			glob := `[".agentcore-outcome.json"]`
+			if len(req.Profile.MCP) != 0 {
+				glob = `[]`
+			}
+			data = `{"node":{"snapshot":{"id":"finished-snapshot","model":"test-model","provider":"local","lastReply":"finished","transcript":"called edit","workspace":{"glob":` + glob + `,"changes":{"filter":{"asPatch":{"contents":` + string(change) + `}}}}}}}`
 		case strings.Contains(q, "file(path:"):
 			data = `{"node":{"workspace":{"file":{"contents":"{\"status\":\"done\"}"}}}}`
 		default:
@@ -263,7 +342,11 @@ func daggerTestRunner(t *testing.T, req Request, state, patch string, waiting ch
 	}))
 	t.Cleanup(server.Close)
 	port := strings.TrimPrefix(server.URL, "http://127.0.0.1:")
-	bin := agenttest.Script(t, "dagger", `test -f old.txt && test ! -s dagger.toml && test ! -e private.txt && test ! -L outside-link || exit 22
+	preflight := `test -f old.txt && test ! -s dagger.toml && test ! -e private.txt && test ! -L outside-link || exit 22`
+	if len(req.Profile.MCP) != 0 {
+		preflight = `test -z "$(ls -A)" && test -z "${TURN_BEARER+x}" || exit 22`
+	}
+	bin := agenttest.Script(t, "dagger", preflight+`
 printf '%s\n' '{"port":`+port+`,"session_token":"test-handshake-token"}'
 cat >/dev/null
 `)
