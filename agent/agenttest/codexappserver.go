@@ -53,6 +53,36 @@ type CodexAppServerAction struct {
 	Request *CodexAppServerMessage `json:"request,omitempty"`
 }
 
+// CodexTokenBreakdown is one breakdown of a thread/tokenUsage/updated
+// notification's tokenUsage, in codex's own field names: InputTokens
+// counts CachedInputTokens too, and OutputTokens counts
+// ReasoningOutputTokens too.
+type CodexTokenBreakdown struct {
+	TotalTokens           int64 `json:"totalTokens"`
+	InputTokens           int64 `json:"inputTokens"`
+	CachedInputTokens     int64 `json:"cachedInputTokens"`
+	OutputTokens          int64 `json:"outputTokens"`
+	ReasoningOutputTokens int64 `json:"reasoningOutputTokens"`
+}
+
+// CodexTokenUsageUpdated is the thread/tokenUsage/updated notification
+// codex sends after a model request: last is that request's usage and
+// total the thread's running total, every request's last added up since
+// the thread began. Sent as an Actions step it is a live update; sent
+// again unchanged it is a repeat; sent in ThreadNotify with an earlier
+// turn's id it is the replay codex sends on thread/resume.
+func CodexTokenUsageUpdated(threadID, turnID string, total, last CodexTokenBreakdown) CodexAppServerMessage {
+	return CodexAppServerMessage{Method: "thread/tokenUsage/updated", Params: map[string]any{
+		"threadId": threadID,
+		"turnId":   turnID,
+		"tokenUsage": map[string]any{
+			"total":              total,
+			"last":               last,
+			"modelContextWindow": 272000,
+		},
+	}}
+}
+
 // CodexAppServerInterrupt scripts how a fake `codex app-server` answers
 // `turn/interrupt`. A script with no CodexAppServerInterrupt ignores every
 // `turn/interrupt` it is sent: it never answers it. Given one, every
@@ -103,6 +133,12 @@ type CodexAppServerScript struct {
 	// ThreadError for thread/resume only.
 	ResumeID    string         `json:"resumeID,omitempty"`
 	ResumeError *CodexRPCError `json:"resumeError,omitempty"`
+
+	// ThreadNotify are notifications the fake sends, in order, right
+	// after answering thread/start or thread/resume and before it reads
+	// turn/start: where codex replays a resumed thread's stored token
+	// usage (see CodexTokenUsageUpdated).
+	ThreadNotify []CodexAppServerMessage `json:"threadNotify,omitempty"`
 
 	// TurnID is turn/start's answer, as {"turn":{"id":TurnID}}.
 	TurnID string `json:"turnID,omitempty"`
@@ -448,6 +484,9 @@ func RunCodexAppServer() int {
 		return 0
 	}
 	respond(msg.ID, map[string]any{"thread": map[string]any{"id": threadID}}, nil)
+	for _, n := range script.ThreadNotify {
+		notify(n.Method, n.Params)
+	}
 
 	msg, ok = await("turn/start")
 	if !ok {

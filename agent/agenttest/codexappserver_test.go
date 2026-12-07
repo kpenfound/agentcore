@@ -467,3 +467,54 @@ func TestCodexAppServerIgnoresInterruptByDefault(t *testing.T) {
 		t.Fatalf("turn/interrupt was answered though not scripted: %s", c.out.Text())
 	}
 }
+
+// ThreadNotify's notifications arrive right after thread/resume's answer,
+// before turn/start's, the place codex replays a resumed thread's stored
+// token usage; CodexTokenUsageUpdated carries codex's field names.
+func TestCodexAppServerThreadNotifyPrecedesTurnStart(t *testing.T) {
+	total := agenttest.CodexTokenBreakdown{TotalTokens: 1650, InputTokens: 1000, CachedInputTokens: 600, OutputTokens: 650, ReasoningOutputTokens: 250}
+	bin, _ := agenttest.CodexAppServer(t, agenttest.CodexAppServerScript{
+		ResumeID:     "thread-1",
+		TurnID:       "turn-2",
+		ThreadNotify: []agenttest.CodexAppServerMessage{agenttest.CodexTokenUsageUpdated("thread-1", "turn-1", total, total)},
+	})
+	c := startCodex(t, bin, "app-server")
+	c.handshake()
+
+	c.send(map[string]any{"id": 3, "method": "thread/resume", "params": map[string]any{"cwd": "/work", "threadId": "thread-1"}})
+	if msg := c.recv(); msg["id"] != float64(3) {
+		t.Fatalf("thread/resume answer: %v", msg)
+	}
+	msg := c.recv()
+	if msg["method"] != "thread/tokenUsage/updated" {
+		t.Fatalf("expected the replayed thread/tokenUsage/updated, got %v", msg)
+	}
+	b, err := json.Marshal(msg["params"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got struct {
+		ThreadID   string `json:"threadId"`
+		TurnID     string `json:"turnId"`
+		TokenUsage struct {
+			Total              agenttest.CodexTokenBreakdown `json:"total"`
+			Last               agenttest.CodexTokenBreakdown `json:"last"`
+			ModelContextWindow int64                         `json:"modelContextWindow"`
+		} `json:"tokenUsage"`
+	}
+	if err := json.Unmarshal(b, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.ThreadID != "thread-1" || got.TurnID != "turn-1" || got.TokenUsage.Total != total || got.TokenUsage.Last != total || got.TokenUsage.ModelContextWindow == 0 {
+		t.Errorf("params = %s", b)
+	}
+
+	c.send(map[string]any{"id": 4, "method": "turn/start", "params": map[string]any{"threadId": "thread-1", "input": validTurnInput}})
+	if msg := c.recv(); msg["id"] != float64(4) {
+		t.Fatalf("turn/start answer: %v", msg)
+	}
+	c.closeStdin()
+	if err := c.wait(); err != nil {
+		t.Fatalf("fake codex app-server exit: %v", err)
+	}
+}

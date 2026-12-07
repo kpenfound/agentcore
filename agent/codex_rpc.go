@@ -253,6 +253,8 @@ type codexConversation struct {
 	// token counts into as they arrive, so a turn that ends interrupted,
 	// failed or with an error keeps them.
 	usage *usageMeter
+	// tokens is the turn's token accounting; see recordTokenUsage.
+	tokens codexTurnTokens
 }
 
 func newCodexConversation(stdin io.Writer, stdout io.Reader, transcript io.Writer, usage *usageMeter) *codexConversation {
@@ -344,10 +346,11 @@ func (c *codexConversation) await(id int, method string) (json.RawMessage, error
 			c.recordRateLimit(l.Params)
 		case l.Method == codexMCPStartupMethod:
 			c.recordMCPStartup(l.Params)
+		case l.Method == codexTokenUsageMethod:
+			c.recordTokenUsage(l.Params)
 		case l.Method != "":
-			// A notification this phase does not otherwise act on
-			// (thread/tokenUsage/updated, …): already recorded in the
-			// transcript by readLine.
+			// A notification this phase does not otherwise act on:
+			// already recorded in the transcript by readLine.
 		case string(l.ID) == wantID:
 			if l.Error != nil {
 				return nil, fmt.Errorf("%s: %s", method, l.Error.Message)
@@ -432,6 +435,8 @@ func (c *codexConversation) awaitTurnCompleted(stop <-chan struct{}) error {
 				c.recordRateLimit(l.Params)
 			case codexMCPStartupMethod:
 				c.recordMCPStartup(l.Params)
+			case codexTokenUsageMethod:
+				c.recordTokenUsage(l.Params)
 			case "error":
 				return codexServerError(l.Params)
 			}
@@ -457,6 +462,135 @@ func (c *codexConversation) sendInterrupt() error {
 		"method":  "turn/interrupt",
 		"params":  map[string]any{"threadId": c.threadID, "turnId": c.turnID},
 	})
+}
+
+// codexTokenUsageMethod reports the thread's token usage after a model
+// request; recordTokenUsage reads it.
+const codexTokenUsageMethod = "thread/tokenUsage/updated"
+
+// codexTokenBreakdown is one breakdown of thread/tokenUsage/updated's
+// tokenUsage, as codex-rs/app-server-protocol's TokenUsageBreakdown
+// serializes it. It is comparable, so a total can key a set.
+type codexTokenBreakdown struct {
+	TotalTokens           int64 `json:"totalTokens"`
+	InputTokens           int64 `json:"inputTokens"`
+	CachedInputTokens     int64 `json:"cachedInputTokens"`
+	CacheWriteInputTokens int64 `json:"cacheWriteInputTokens"`
+	OutputTokens          int64 `json:"outputTokens"`
+	ReasoningOutputTokens int64 `json:"reasoningOutputTokens"`
+}
+
+// codexTokenUsageUpdate is thread/tokenUsage/updated's params. TokenUsage
+// is nil when the notification carried none.
+type codexTokenUsageUpdate struct {
+	TurnID     string `json:"turnId"`
+	TokenUsage *struct {
+		Total codexTokenBreakdown `json:"total"`
+		Last  codexTokenBreakdown `json:"last"`
+	} `json:"tokenUsage"`
+}
+
+// codexTurnTokens is one turn's token accounting: the updates that arrived
+// before turn/start's answer named the turn, the totals already counted,
+// and the sum of their requests.
+type codexTurnTokens struct {
+	started bool
+	early   []codexTokenUsageUpdate
+	counted map[codexTokenBreakdown]bool
+	sum     TokenUsage
+}
+
+// codexRequestUsage maps one model request's breakdown (a notification's
+// `last`) onto the four types. codex passes the Responses API's usage
+// through (codex-rs/codex-api/src/sse/responses.rs, From<ResponseCompletedUsage>):
+// inputTokens is input_tokens, which counts the cached tokens too, and
+// cachedInputTokens is input_tokens_details.cached_tokens, so Input is
+// inputTokens minus cachedInputTokens and CacheRead is cachedInputTokens.
+// outputTokens is output_tokens, which already counts the reasoning tokens
+// that reasoningOutputTokens (output_tokens_details.reasoning_tokens)
+// breaks out, so Output is outputTokens and reasoning is not added again.
+// CacheWrite is 0: codex reports no cache-write figure apart from its
+// input. A cacheWriteInputTokens figure, which recent codex versions carry
+// and OpenAI's models leave at 0, is a part of inputTokens, so those
+// tokens stay in Input, which holds every input token not read from the
+// cache. A breakdown whose cached tokens exceed its input maps to a
+// negative Input and is not counted.
+func codexRequestUsage(b codexTokenBreakdown) TokenUsage {
+	return TokenUsage{
+		Input:     b.InputTokens - b.CachedInputTokens,
+		CacheRead: b.CachedInputTokens,
+		Output:    b.OutputTokens,
+	}
+}
+
+// recordTokenUsage reads one thread/tokenUsage/updated notification and
+// reports the turn's tokens so far into the session's usageMeter, so they
+// survive a turn that ends interrupted, failed or with an error.
+//
+// The per-turn figure: codex sends this notification after every model
+// request (and again, unchanged, beside a rate-limit update). `last` is that
+// one request's usage and `total` is the thread's running total, every
+// request's `last` added up since the thread began, earlier turns and
+// earlier processes included (codex-rs/protocol TokenUsageInfo::new_or_append).
+// The turn's usage is the sum of `last` over this turn's updates, mapped
+// by codexRequestUsage, so a thread whose total is already non-zero when
+// the turn starts contributes nothing from before it. `total` is not
+// subtracted from: codex resets it to the context window's size, with
+// every other field zero, when a request overflows the window.
+//
+// Repeated and replayed updates: an update whose `total` this turn has
+// already counted restates a request already counted (each request adds
+// to the total, so a new one moves it) and adds nothing. An update naming
+// another turn is not this turn's and is not counted: thread/resume
+// replays the thread's stored usage under the turn that recorded it
+// (codex-rs/app-server token_usage_replay.rs). turn/start's answer is what
+// names this turn, so an update read before it is held until then and
+// counted only when it names that turn; an update after it with no turnId
+// is counted. A turn none of whose updates count leaves the usage unknown.
+func (c *codexConversation) recordTokenUsage(params json.RawMessage) {
+	var u codexTokenUsageUpdate
+	if json.Unmarshal(params, &u) != nil || u.TokenUsage == nil {
+		return
+	}
+	if !c.tokens.started {
+		c.tokens.early = append(c.tokens.early, u)
+		return
+	}
+	c.countTokens(u)
+}
+
+// startTokenTurn marks turn/start answered, c.turnID holding the turn's id,
+// and counts the updates read before it that name this turn.
+func (c *codexConversation) startTokenTurn() {
+	c.tokens.started = true
+	early := c.tokens.early
+	c.tokens.early = nil
+	for _, u := range early {
+		if c.turnID != "" && u.TurnID == c.turnID {
+			c.countTokens(u)
+		}
+	}
+}
+
+// countTokens adds one update's request to the turn's sum unless it names
+// another turn or restates a total already counted.
+func (c *codexConversation) countTokens(u codexTokenUsageUpdate) {
+	if c.turnID != "" && u.TurnID != "" && u.TurnID != c.turnID {
+		return
+	}
+	if c.tokens.counted[u.TokenUsage.Total] {
+		return
+	}
+	req := codexRequestUsage(u.TokenUsage.Last)
+	if !req.valid() {
+		return
+	}
+	if c.tokens.counted == nil {
+		c.tokens.counted = map[codexTokenBreakdown]bool{}
+	}
+	c.tokens.counted[u.TokenUsage.Total] = true
+	c.tokens.sum = c.tokens.sum.add(req)
+	c.usage.set(c.tokens.sum)
 }
 
 // codexMCPStartupMethod reports one MCP server's startup: "starting",
@@ -690,6 +824,7 @@ func (c *codexConversation) run(turn codexRPCTurn, stop <-chan struct{}) (*codex
 	if json.Unmarshal(result, &startedTurn) == nil {
 		c.turnID = startedTurn.Turn.ID
 	}
+	c.startTokenTurn()
 
 	if err := c.awaitTurnCompleted(stop); err != nil {
 		return nil, err
