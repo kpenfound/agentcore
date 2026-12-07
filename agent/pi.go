@@ -237,7 +237,7 @@ func (m piMessage) text() string {
 // that stopped ended without saying, like a claude stream with no result
 // event. Pi has no rate-limit event; a provider that refused the request
 // says so in the error message, which SessionLimited reads.
-func (piBackend) consume(r *Runner, stdout io.Reader, transcript io.Writer, cost *costMeter) (*streamEnd, *RateLimit, error) {
+func (piBackend) consume(r *Runner, stdout io.Reader, transcript io.Writer, cost *costMeter, usage *usageMeter) (*streamEnd, *RateLimit, error) {
 	var end *streamEnd
 	var sessionID, lastText string
 	turns := 0

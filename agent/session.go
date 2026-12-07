@@ -136,10 +136,19 @@ type Result struct {
 	// runner stopped the session for it, or it ended with a final cost at
 	// or over the cap. ErrorSubtype is SubtypeCostCap, and CostUSD is the
 	// cost observed until then. A caller's cancellation is never this.
-	CostCapped bool    `json:"cost_capped,omitempty"`
-	TimedOut   bool    `json:"timed_out"`
-	Outcome    Outcome `json:"outcome"`
-	HasOutcome bool    `json:"has_outcome"`
+	CostCapped bool `json:"cost_capped,omitempty"`
+	// Usage is the tokens this turn used, as the backend's stream reported
+	// them, and UsageKnown whether the stream reported usage the runner can
+	// attribute to this invocation. A stream that reported none, a claude
+	// result event zeroed by a crash and a resumed claude turn leave it
+	// unknown, with zero counts: nothing estimates them. A turn that ended
+	// early keeps the counts reported until then. Each backend's parser
+	// states how its figures map onto the four counts.
+	Usage      TokenUsage `json:"usage"`
+	UsageKnown bool       `json:"usage_known"`
+	TimedOut   bool       `json:"timed_out"`
+	Outcome    Outcome    `json:"outcome"`
+	HasOutcome bool       `json:"has_outcome"`
 	// RateLimit is the last rate-limit event of the session's stream, or
 	// nil when it carried none.
 	RateLimit *RateLimit `json:"rate_limit,omitempty"`
@@ -448,6 +457,7 @@ func (r *Runner) runTurn(ctx context.Context, req Request, kind turnKind) (*Resu
 		r.Logger.Warn("session cost cap reached", "session", req.Name, "role", req.Profile.Name, "cap_usd", req.CostCapUSD)
 		stopForCost(errCostCap)
 	}}
+	usage := &usageMeter{resumed: req.ResumeID != ""}
 	runCtx, cancel := context.WithTimeout(capCtx, timeout)
 	defer cancel()
 
@@ -571,13 +581,13 @@ func (r *Runner) runTurn(ctx context.Context, req Request, kind turnKind) (*Resu
 			_, scanErr = io.WriteString(stdinPipe, stdin)
 		}
 		if scanErr == nil {
-			final, limit, scanErr = stdinBE.consumeStdin(r, req, paths, stdinPipe, stdout, transcript, cost)
+			final, limit, scanErr = stdinBE.consumeStdin(r, req, paths, stdinPipe, stdout, transcript, cost, usage)
 		}
 		if done != nil {
 			close(done)
 		}
 	} else {
-		final, limit, scanErr = be.impl.consume(r, stdout, transcript, cost)
+		final, limit, scanErr = be.impl.consume(r, stdout, transcript, cost, usage)
 	}
 	waitErr := cmd.Wait()
 	res.Duration = time.Since(started)
@@ -591,6 +601,7 @@ func (r *Runner) runTurn(ctx context.Context, req Request, kind turnKind) (*Resu
 
 	res.RateLimit = limit
 	res.CostUSD, res.CostKnown = cost.usd, cost.known
+	res.Usage, res.UsageKnown = usage.usage, usage.known
 	if final != nil {
 		res.ClaudeID = final.SessionID
 		res.ResultText = final.Result

@@ -36,11 +36,11 @@ func (fakeStdinBackend) command(_ context.Context, r *Runner, b Backend, _ Reque
 // consume is never called: the runner finds consumeStdin by type assertion
 // first and calls that instead. It exists only so fakeStdinBackend
 // satisfies backend, the interface Backend.impl is declared to hold.
-func (fakeStdinBackend) consume(*Runner, io.Reader, io.Writer, *costMeter) (*streamEnd, *RateLimit, error) {
+func (fakeStdinBackend) consume(*Runner, io.Reader, io.Writer, *costMeter, *usageMeter) (*streamEnd, *RateLimit, error) {
 	panic("fakeStdinBackend: consume called; the runner must dispatch to stdinBackend.consumeStdin")
 }
 
-func (fakeStdinBackend) consumeStdin(r *Runner, _ Request, _ sessionPaths, stdin io.WriteCloser, stdout io.Reader, transcript io.Writer, cost *costMeter) (*streamEnd, *RateLimit, error) {
+func (fakeStdinBackend) consumeStdin(r *Runner, _ Request, _ sessionPaths, stdin io.WriteCloser, stdout io.Reader, transcript io.Writer, cost *costMeter, _ *usageMeter) (*streamEnd, *RateLimit, error) {
 	if _, err := io.WriteString(stdin, `{"type":"request","text":"ping"}`+"\n"); err != nil {
 		_ = stdin.Close()
 		return nil, nil, err

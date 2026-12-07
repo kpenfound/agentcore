@@ -99,7 +99,7 @@ func runCodexFakeConversationStop(t *testing.T, turn codexRPCTurn, stop <-chan s
 		_ = stdinR.Close()
 	}()
 	var transcript bytes.Buffer
-	out, err := codexRPCRun(stdinW, stdoutR, &transcript, turn, stop)
+	out, err := codexRPCRun(stdinW, stdoutR, &transcript, turn, stop, &usageMeter{})
 	<-done
 	return out, err, transcript.String()
 }
@@ -676,7 +676,7 @@ func TestCodexAnswerClosedRule(t *testing.T) {
 	}
 	for _, method := range methods {
 		t.Run(method, func(t *testing.T) {
-			c := newCodexConversation(io.Discard, strings.NewReader(""), io.Discard)
+			c := newCodexConversation(io.Discard, strings.NewReader(""), io.Discard, &usageMeter{})
 			var sent map[string]any
 			c.stdin = &capturingWriter{on: func(data []byte) {
 				_ = json.Unmarshal(data, &sent)
@@ -704,7 +704,7 @@ func TestCodexAnswerClosedRule(t *testing.T) {
 	}
 
 	t.Run(codexElicitationMethod, func(t *testing.T) {
-		c := newCodexConversation(io.Discard, strings.NewReader(""), io.Discard)
+		c := newCodexConversation(io.Discard, strings.NewReader(""), io.Discard, &usageMeter{})
 		var sent map[string]any
 		c.stdin = &capturingWriter{on: func(data []byte) {
 			_ = json.Unmarshal(data, &sent)
@@ -931,7 +931,7 @@ func TestCodexRPCAppServerEndsDeterministically(t *testing.T) {
 		}
 		stdoutR, _ := io.Pipe()
 		var transcript bytes.Buffer
-		_, err := codexRPCRun(stdinW, stdoutR, &transcript, codexRPCTurn{Cwd: "/w", Prompt: "p"}, nil)
+		_, err := codexRPCRun(stdinW, stdoutR, &transcript, codexRPCTurn{Cwd: "/w", Prompt: "p"}, nil, &usageMeter{})
 		if err == nil || err.Error() != want {
 			t.Fatalf("err = %v, want %q", err, want)
 		}
@@ -949,7 +949,7 @@ func TestCodexRPCAppServerEndsDeterministically(t *testing.T) {
 			_ = stdinR.Close()
 		}()
 		var transcript bytes.Buffer
-		_, err := codexRPCRun(stdinW, stdoutR, &transcript, codexRPCTurn{Cwd: "/w", Prompt: "p"}, nil)
+		_, err := codexRPCRun(stdinW, stdoutR, &transcript, codexRPCTurn{Cwd: "/w", Prompt: "p"}, nil, &usageMeter{})
 		<-done
 		if err == nil || err.Error() != want {
 			t.Fatalf("err = %v, want %q", err, want)

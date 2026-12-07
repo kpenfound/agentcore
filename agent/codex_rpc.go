@@ -248,12 +248,17 @@ type codexConversation struct {
 	// diagnostics are the MCP server startup failures and failed MCP tool
 	// calls the server reported, in the order they arrived, each once.
 	diagnostics []string
+	// usage is the session's usageMeter, which both the pre-turn loop
+	// (await) and the turn loop (awaitTurnCompleted) report this turn's
+	// token counts into as they arrive, so a turn that ends interrupted,
+	// failed or with an error keeps them.
+	usage *usageMeter
 }
 
-func newCodexConversation(stdin io.Writer, stdout io.Reader, transcript io.Writer) *codexConversation {
+func newCodexConversation(stdin io.Writer, stdout io.Reader, transcript io.Writer, usage *usageMeter) *codexConversation {
 	sc := bufio.NewScanner(stdout)
 	sc.Buffer(make([]byte, 0, 1024*1024), 64*1024*1024)
-	return &codexConversation{stdin: stdin, scanner: sc, transcript: transcript, nextID: 1}
+	return &codexConversation{stdin: stdin, scanner: sc, transcript: transcript, nextID: 1, usage: usage}
 }
 
 // writeTranscript records one line the conversation read or wrote, exactly
@@ -603,12 +608,14 @@ func (c *codexConversation) recordTurnCompleted(params json.RawMessage) error {
 // writes and every request and response the driver sends goes to
 // transcript. The outcome's RateLimit is the account/rateLimits/updated
 // notification last seen, nil when none arrived. stop is the runner's own
-// interrupt signal; see awaitTurnCompleted. A conversation that ends in
-// an error returns it with an outcome carrying only the diagnostics
-// gathered until then.
-func codexRPCRun(stdin io.WriteCloser, stdout io.Reader, transcript io.Writer, turn codexRPCTurn, stop <-chan struct{}) (*codexRPCOutcome, error) {
+// interrupt signal; see awaitTurnCompleted. usage is the session's
+// usageMeter, which the conversation reports this turn's token counts into
+// as they arrive. A conversation that ends in an error returns it with an
+// outcome carrying only the diagnostics gathered until then; the counts
+// stay in usage.
+func codexRPCRun(stdin io.WriteCloser, stdout io.Reader, transcript io.Writer, turn codexRPCTurn, stop <-chan struct{}, usage *usageMeter) (*codexRPCOutcome, error) {
 	defer func() { _ = stdin.Close() }()
-	c := newCodexConversation(stdin, stdout, transcript)
+	c := newCodexConversation(stdin, stdout, transcript, usage)
 	outcome, err := c.run(turn, stop)
 	if err != nil {
 		return &codexRPCOutcome{streamEnd: streamEnd{Diagnostics: c.diagnostics}}, err

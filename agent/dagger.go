@@ -107,11 +107,11 @@ func (daggerBackend) command(_ context.Context, r *Runner, b Backend, req Reques
 	return b.executable(r), args, "", nil, nil
 }
 
-func (daggerBackend) consume(*Runner, io.Reader, io.Writer, *costMeter) (*streamEnd, *RateLimit, error) {
+func (daggerBackend) consume(*Runner, io.Reader, io.Writer, *costMeter, *usageMeter) (*streamEnd, *RateLimit, error) {
 	return nil, nil, fmt.Errorf("Dagger requires the session handshake")
 }
 
-func (daggerBackend) consumeStdin(_ *Runner, req Request, paths sessionPaths, stdin io.WriteCloser, stdout io.Reader, transcript io.Writer, _ *costMeter) (*streamEnd, *RateLimit, error) {
+func (daggerBackend) consumeStdin(_ *Runner, req Request, paths sessionPaths, stdin io.WriteCloser, stdout io.Reader, transcript io.Writer, _ *costMeter, _ *usageMeter) (*streamEnd, *RateLimit, error) {
 	defer stdin.Close()
 	r := bufio.NewReaderSize(stdout, 4096)
 	line, err := r.ReadSlice('\n')
