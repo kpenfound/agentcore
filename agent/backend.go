@@ -851,7 +851,9 @@ func makeSuccessEnd(sessionID, result string, turns int) *streamEnd {
 //     the run ends with a "step_finish" whose reason is "stop" or with an
 //     "error" event. opencode reports each step's cost in dollars, so a
 //     session's cost is the sum and is known — zero for a local model,
-//     which is a real zero — unless no step finished at all.
+//     which is a real zero — unless no step finished at all. Each
+//     "step_finish" carries the step's tokens in `part.tokens` as well,
+//     summed the same way (opencodeTokens).
 type opencodeBackend struct{}
 
 // EnvOpenCodeConfig is the variable opencode reads a configuration file's
@@ -1347,6 +1349,8 @@ type opencodeEvent struct {
 		Text   string  `json:"text"`
 		Reason string  `json:"reason"`
 		Cost   float64 `json:"cost"`
+		// Tokens is nil when the step carried no token counts.
+		Tokens *opencodeTokens `json:"tokens"`
 	} `json:"part"`
 	Error struct {
 		Name string `json:"name"`
@@ -1356,9 +1360,58 @@ type opencodeEvent struct {
 	} `json:"error"`
 }
 
+// opencodeTokens is the token counts of one finished step, the `tokens`
+// object of opencode's step-finish part (StepFinishPart in
+// packages/opencode/src/session/message-v2.ts). opencode normalizes them
+// across providers before reporting them, in getUsage
+// (packages/opencode/src/session/index.ts) in its 1.x releases and
+// SessionUsage.tokens (packages/core/src/session/usage.ts) on its current
+// branch, https://github.com/anomalyco/opencode:
+//
+//   - input is the input tokens not served from the cache: opencode
+//     subtracts cache.read and cache.write from the provider's input figure
+//     before reporting it, so input maps to Input as it is.
+//   - output is the output tokens other than reasoning: opencode subtracts
+//     reasoning from the provider's output figure (`outputTokens -
+//     reasoningTokens`, Usage.visibleOutputTokens), and its own total adds
+//     output and reasoning. Output is output + reasoning, which counts
+//     reasoning once.
+//   - cache.read maps to CacheRead and cache.write to CacheWrite.
+//
+// Releases before 1.4.0 reported the provider's output figure as output
+// unchanged, which for an OpenAI-style provider already holds the
+// reasoning tokens, so on those releases Output counts that provider's
+// reasoning twice; the stream does not say which release wrote it.
+//
+// The step's counts are added to the turn's usage as each step finishes,
+// so a session stopped part way (a timeout, the cost cap, the process
+// exiting) keeps the steps it finished. A resumed session (--session)
+// streams only this invocation's steps, so the sum is this turn's alone.
+// A stream with no finished step reports no usage.
+type opencodeTokens struct {
+	Input     int64 `json:"input"`
+	Output    int64 `json:"output"`
+	Reasoning int64 `json:"reasoning"`
+	Cache     struct {
+		Read  int64 `json:"read"`
+		Write int64 `json:"write"`
+	} `json:"cache"`
+}
+
+// usage maps one step's counts onto the four types (opencodeTokens).
+func (t opencodeTokens) usage() TokenUsage {
+	return TokenUsage{
+		Input:      t.Input,
+		CacheRead:  t.Cache.Read,
+		CacheWrite: t.Cache.Write,
+		Output:     t.Output + t.Reasoning,
+	}
+}
+
 // consume reads opencode's event stream. The session id is on every event,
 // the last text event is the result text, every finished step is a turn
-// and the steps' costs add up to the session's; a "step_finish" whose
+// and the steps' costs and tokens (opencodeTokens) add up to the
+// session's; a "step_finish" whose
 // reason is "stop" says the run ended well, and an "error" event that it
 // did not, with the error's message as the result text. A stream that ends
 // with neither ended without saying, like a claude stream with no result
@@ -1389,6 +1442,9 @@ func (opencodeBackend) consume(r *Runner, stdout io.Reader, transcript io.Writer
 		case "step_finish":
 			turns++
 			cost.add(ev.Part.Cost)
+			if ev.Part.Tokens != nil {
+				usage.add(ev.Part.Tokens.usage())
+			}
 			switch ev.Part.Reason {
 			case "stop":
 				end = &streamEnd{Subtype: "success"}
