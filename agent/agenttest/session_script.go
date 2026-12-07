@@ -64,6 +64,9 @@ unexpected() {
 }
 `
 
+// sessionTurnID is the id the fake app server gives every Codex turn.
+const sessionTurnID = "scripted-turn"
+
 const sessionDriver = `
 case "$backend:$1:$2" in
   codex:mcp:list) printf '[]\n'; exit 0 ;;
@@ -119,8 +122,9 @@ while IFS= read -r line; do
       [ "${claimed:-}" = yes ] || unexpected "$line"
       # Refuse a bare prompt string, which the app-server protocol rejects.
       case "$line" in *'"input":[{'*'"type":"text"'*) ;; *) unexpected "$line" ;; esac
-      printf '{"jsonrpc":"2.0","id":%s,"result":{"turn":{"id":"scripted-turn"}}}\n' "$id"
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"turn":{"id":"` + sessionTurnID + `"}}}\n' "$id"
       eval "$actions"
+      printf '%s' "$usage_event"
       [ "$ending" != never-ends ] || wait_forever
       printf '%s' "$events"
       ;;

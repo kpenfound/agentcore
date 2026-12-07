@@ -41,9 +41,10 @@ type backend interface {
 	command(ctx context.Context, r *Runner, b Backend, req Request, paths sessionPaths) (bin string, args []string, stdin string, env []envVar, err error)
 	// consume reads the CLI's stdout to its end, copying every line to the
 	// transcript (and to r.Stream when set), reports every cost the stream
-	// carries to cost as it is read, and returns what the stream said at
-	// its end: nil when it ended without saying.
-	consume(r *Runner, stdout io.Reader, transcript io.Writer, cost *costMeter) (*streamEnd, *RateLimit, error)
+	// carries to cost and every token count it can attribute to this turn
+	// to usage as it is read, and returns what the stream said at its end:
+	// nil when it ended without saying.
+	consume(r *Runner, stdout io.Reader, transcript io.Writer, cost *costMeter, usage *usageMeter) (*streamEnd, *RateLimit, error)
 }
 
 // A stdinBackend is a backend whose turn is a conversation rather than a
@@ -62,7 +63,7 @@ type backend interface {
 // ordinary, ToolsAll, held and restricted alike — as one `codex app-server`
 // conversation over the session's own stdin and stdout.
 type stdinBackend interface {
-	consumeStdin(r *Runner, req Request, paths sessionPaths, stdin io.WriteCloser, stdout io.Reader, transcript io.Writer, cost *costMeter) (*streamEnd, *RateLimit, error)
+	consumeStdin(r *Runner, req Request, paths sessionPaths, stdin io.WriteCloser, stdout io.Reader, transcript io.Writer, cost *costMeter, usage *usageMeter) (*streamEnd, *RateLimit, error)
 }
 
 // An interruptibleStdinBackend is a stdinBackend whose running turn can be
@@ -121,9 +122,9 @@ type sessionPaths struct {
 
 // streamEnd is what a backend read off the end of a session's stream, in
 // the terms Result is written in: the fields a backend cannot supply stay
-// zero. The cost is not among them: the backend reports it to the turn's
-// costMeter as the stream goes, so a stream that ends without saying keeps
-// what it cost until then.
+// zero. The cost and the token usage are not among them: the backend
+// reports them to the turn's costMeter and usageMeter as the stream goes,
+// so a stream that ends without saying keeps what was reported until then.
 type streamEnd struct {
 	SessionID string
 	Result    string
@@ -136,10 +137,9 @@ type streamEnd struct {
 	// may not mention: an MCP server that did not start, an MCP tool call
 	// that failed.
 	Diagnostics []string
-	// Usage, StructuredOutput and Model are what claude's result event and
-	// stream report beyond the Result's own fields; only a completion reads
-	// them, and Result does not carry them.
-	Usage            tokenUsage
+	// StructuredOutput and Model are what claude's result event and stream
+	// report beyond the Result's own fields; only a completion reads them,
+	// and Result does not carry them.
 	StructuredOutput json.RawMessage
 	Model            string
 	// CostReported is whether the result event carried total_cost_usd at all.
@@ -290,12 +290,8 @@ type streamResult struct {
 	NumTurns     int      `json:"num_turns"`
 	TotalCostUSD *float64 `json:"total_cost_usd"`
 	DurationMS   int64    `json:"duration_ms"`
-	Usage        struct {
-		InputTokens         int64 `json:"input_tokens"`
-		OutputTokens        int64 `json:"output_tokens"`
-		CacheCreationTokens int64 `json:"cache_creation_input_tokens"`
-		CacheReadTokens     int64 `json:"cache_read_input_tokens"`
-	} `json:"usage"`
+	// Usage is nil when the event carried no usage object.
+	Usage *claudeResultUsage `json:"usage"`
 	// ModelUsage is keyed by the models that answered.
 	ModelUsage       map[string]modelUsage `json:"modelUsage"`
 	StructuredOutput json.RawMessage       `json:"structured_output"`
@@ -305,10 +301,75 @@ type modelUsage struct {
 	OutputTokens int64 `json:"outputTokens"`
 }
 
-// tokenUsage is the token counts of a turn as claude's result event reports
-// them.
-type tokenUsage struct {
-	Input, Output, CacheCreation, CacheRead int64
+// claudeResultUsage is the usage object of claude's result event.
+type claudeResultUsage struct {
+	InputTokens         int64 `json:"input_tokens"`
+	OutputTokens        int64 `json:"output_tokens"`
+	CacheCreationTokens int64 `json:"cache_creation_input_tokens"`
+	CacheReadTokens     int64 `json:"cache_read_input_tokens"`
+}
+
+// turnUsage is the token usage of a claude turn, taken from its result
+// event's usage object alone, and whether the turn has one. Claude Code
+// documents that object at
+// https://code.claude.com/docs/en/agent-sdk/cost-tracking, and its
+// changelog (https://github.com/anthropics/claude-code/blob/main/CHANGELOG.md)
+// records when resumed sessions began restoring it.
+//
+// Mapping: input_tokens is Input, cache_read_input_tokens is CacheRead,
+// cache_creation_input_tokens is CacheWrite and output_tokens is Output.
+// These are the Messages API's usage fields, where input_tokens leaves out
+// the cached tokens the other two count and output_tokens includes any
+// thinking tokens, so the four counts are disjoint as reported.
+//
+// Crashed result: a Claude Code process that crashes emits a final
+// error_during_execution result whose usage may be zeroed ("Recover totals
+// after a session crash"). A result whose subtype is not "success" and
+// whose four counts are all zero is that case, and leaves the usage
+// unknown rather than a known zero. A stream with no result event, or a
+// result event without a usage object, leaves it unknown too. The
+// per-message usage of the assistant events is never summed in its place:
+// their output_tokens is a placeholder, and the page says that sum
+// recovers only the main loop's input and cache tokens.
+//
+// Resumed turn (Request.ResumeID, `claude -p --resume`): the result event
+// reports the session's whole spend, not this call's own ("A resumed
+// call's results report the session's whole spend"): Claude Code saves the
+// session's totals when the process exits and restores them when a later
+// call resumes it. Claude Code v2.1.277 made a headless resume restore
+// both "cost and usage totals" (changelog); before it a resumed `claude -p`
+// started them at zero. agentcore's resumed launch passes
+// --system-prompt-snapshot, which v2.1.267 added, so the versions that can
+// run it straddle that change, and a version that restores carries the
+// earlier figure only if the previous process exited normally and saved
+// it. Nothing in the stream tells this invocation's tokens apart from the
+// restored ones, and the only per-turn usage the page documents is the
+// streaming input mode's, which agentcore does not use. A resumed claude
+// turn therefore reports no usage: UsageKnown is false and the counts are
+// zero, never the restored conversation's figures.
+//
+// Documented limits, reported as they are rather than worked around
+// through modelUsage or total_cost_usd: the usage object counts only the
+// top-level agent loop, so tokens used inside subagents are not included;
+// and on an error_max_budget_usd result, which a cost-capped turn ends
+// with because the runner passes --max-budget-usd when
+// Request.CostCapUSD is set, it leaves out the response that crossed the
+// budget. Such a turn's counts are still known: they are what claude
+// reported.
+func (sr *streamResult) turnUsage(resumed bool) (TokenUsage, bool) {
+	if sr.Usage == nil || resumed {
+		return TokenUsage{}, false
+	}
+	u := TokenUsage{
+		Input:      sr.Usage.InputTokens,
+		CacheRead:  sr.Usage.CacheReadTokens,
+		CacheWrite: sr.Usage.CacheCreationTokens,
+		Output:     sr.Usage.OutputTokens,
+	}
+	if sr.Subtype != "success" && u == (TokenUsage{}) {
+		return TokenUsage{}, false
+	}
+	return u, true
 }
 
 // streamModel is the part of claude's "system" init and "assistant" events
@@ -334,9 +395,10 @@ type rateLimitEvent struct {
 }
 
 // consume reads claude's stream-json: the final "result" event carries the
-// result text, the turn count, the cost and the session id, and the last
-// "rate_limit_event" is what the account's capacity looked like.
-func (claudeBackend) consume(r *Runner, stdout io.Reader, transcript io.Writer, cost *costMeter) (*streamEnd, *RateLimit, error) {
+// result text, the turn count, the cost, the token usage (turnUsage) and
+// the session id, and the last "rate_limit_event" is what the account's
+// capacity looked like.
+func (claudeBackend) consume(r *Runner, stdout io.Reader, transcript io.Writer, cost *costMeter, usage *usageMeter) (*streamEnd, *RateLimit, error) {
 	var final *streamResult
 	var limit *RateLimit
 	// initModel is the model the session started with and answered the
@@ -382,6 +444,9 @@ func (claudeBackend) consume(r *Runner, stdout io.Reader, transcript io.Writer, 
 	if final == nil {
 		return nil, limit, err
 	}
+	if u, ok := final.turnUsage(usage.resumed); ok {
+		usage.set(u)
+	}
 	model := answered
 	if model == "" && len(final.ModelUsage) > 0 {
 		for name, u := range final.ModelUsage {
@@ -394,15 +459,11 @@ func (claudeBackend) consume(r *Runner, stdout io.Reader, transcript io.Writer, 
 		model = initModel
 	}
 	return &streamEnd{
-		SessionID: final.SessionID,
-		Result:    final.Result,
-		IsError:   final.IsError,
-		Subtype:   final.Subtype,
-		NumTurns:  final.NumTurns,
-		Usage: tokenUsage{
-			Input: final.Usage.InputTokens, Output: final.Usage.OutputTokens,
-			CacheCreation: final.Usage.CacheCreationTokens, CacheRead: final.Usage.CacheReadTokens,
-		},
+		SessionID:        final.SessionID,
+		Result:           final.Result,
+		IsError:          final.IsError,
+		Subtype:          final.Subtype,
+		NumTurns:         final.NumTurns,
 		StructuredOutput: final.StructuredOutput,
 		Model:            model,
 		CostReported:     final.TotalCostUSD != nil,
@@ -600,7 +661,7 @@ func codexAppServerCommand(ctx context.Context, r *Runner, b Backend, req Reques
 // sending turn/interrupt ahead of the runner's process-group kill.
 // Request.ResumeID goes to codexRPCTurn.ResumeID, so a set id turns
 // thread/start into thread/resume.
-func (codexBackend) consumeStdin(r *Runner, req Request, paths sessionPaths, stdin io.WriteCloser, stdout io.Reader, transcript io.Writer, cost *costMeter) (*streamEnd, *RateLimit, error) {
+func (codexBackend) consumeStdin(r *Runner, req Request, paths sessionPaths, stdin io.WriteCloser, stdout io.Reader, transcript io.Writer, cost *costMeter, usage *usageMeter) (*streamEnd, *RateLimit, error) {
 	var skillRoots []string
 	if paths.skillRoots != nil {
 		skillRoots = *paths.skillRoots
@@ -618,7 +679,7 @@ func (codexBackend) consumeStdin(r *Runner, req Request, paths sessionPaths, std
 		turn.Tools = paths.turn.Tools
 		turn.ConfigDir = req.workDir()
 	}
-	outcome, err := codexRPCRun(stdin, stdout, transcript, turn, paths.stop)
+	outcome, err := codexRPCRun(stdin, stdout, transcript, turn, paths.stop, usage)
 	if err != nil {
 		// codexRPCRun reports every ending spec#9 names — an "error"
 		// notification, a failed turn, an error response to thread/start,
@@ -705,7 +766,7 @@ func codexMCPOverrides(entries map[string]MCPEntry) []string {
 // consume is never reached: codexBackend always implements stdinBackend,
 // so the runner calls consumeStdin instead of this method (session.go). It
 // exists only so codexBackend satisfies the backend interface.
-func (codexBackend) consume(*Runner, io.Reader, io.Writer, *costMeter) (*streamEnd, *RateLimit, error) {
+func (codexBackend) consume(*Runner, io.Reader, io.Writer, *costMeter, *usageMeter) (*streamEnd, *RateLimit, error) {
 	return nil, nil, errors.New("codex: consume is unreachable; codexBackend always converses over consumeStdin")
 }
 
@@ -790,7 +851,9 @@ func makeSuccessEnd(sessionID, result string, turns int) *streamEnd {
 //     the run ends with a "step_finish" whose reason is "stop" or with an
 //     "error" event. opencode reports each step's cost in dollars, so a
 //     session's cost is the sum and is known — zero for a local model,
-//     which is a real zero — unless no step finished at all.
+//     which is a real zero — unless no step finished at all. Each
+//     "step_finish" carries the step's tokens in `part.tokens` as well,
+//     summed the same way (opencodeTokens).
 type opencodeBackend struct{}
 
 // EnvOpenCodeConfig is the variable opencode reads a configuration file's
@@ -1286,6 +1349,8 @@ type opencodeEvent struct {
 		Text   string  `json:"text"`
 		Reason string  `json:"reason"`
 		Cost   float64 `json:"cost"`
+		// Tokens is nil when the step carried no token counts.
+		Tokens *opencodeTokens `json:"tokens"`
 	} `json:"part"`
 	Error struct {
 		Name string `json:"name"`
@@ -1295,16 +1360,65 @@ type opencodeEvent struct {
 	} `json:"error"`
 }
 
+// opencodeTokens is the token counts of one finished step, the `tokens`
+// object of opencode's step-finish part (StepFinishPart in
+// packages/opencode/src/session/message-v2.ts). opencode normalizes them
+// across providers before reporting them, in getUsage
+// (packages/opencode/src/session/index.ts) in its 1.x releases and
+// SessionUsage.tokens (packages/core/src/session/usage.ts) on its current
+// branch, https://github.com/anomalyco/opencode:
+//
+//   - input is the input tokens not served from the cache: opencode
+//     subtracts cache.read and cache.write from the provider's input figure
+//     before reporting it, so input maps to Input as it is.
+//   - output is the output tokens other than reasoning: opencode subtracts
+//     reasoning from the provider's output figure (`outputTokens -
+//     reasoningTokens`, Usage.visibleOutputTokens), and its own total adds
+//     output and reasoning. Output is output + reasoning, which counts
+//     reasoning once.
+//   - cache.read maps to CacheRead and cache.write to CacheWrite.
+//
+// Releases before 1.4.0 reported the provider's output figure as output
+// unchanged, which for an OpenAI-style provider already holds the
+// reasoning tokens, so on those releases Output counts that provider's
+// reasoning twice; the stream does not say which release wrote it.
+//
+// The step's counts are added to the turn's usage as each step finishes,
+// so a session stopped part way (a timeout, the cost cap, the process
+// exiting) keeps the steps it finished. A resumed session (--session)
+// streams only this invocation's steps, so the sum is this turn's alone.
+// A stream with no finished step reports no usage.
+type opencodeTokens struct {
+	Input     int64 `json:"input"`
+	Output    int64 `json:"output"`
+	Reasoning int64 `json:"reasoning"`
+	Cache     struct {
+		Read  int64 `json:"read"`
+		Write int64 `json:"write"`
+	} `json:"cache"`
+}
+
+// usage maps one step's counts onto the four types (opencodeTokens).
+func (t opencodeTokens) usage() TokenUsage {
+	return TokenUsage{
+		Input:      t.Input,
+		CacheRead:  t.Cache.Read,
+		CacheWrite: t.Cache.Write,
+		Output:     t.Output + t.Reasoning,
+	}
+}
+
 // consume reads opencode's event stream. The session id is on every event,
 // the last text event is the result text, every finished step is a turn
-// and the steps' costs add up to the session's; a "step_finish" whose
+// and the steps' costs and tokens (opencodeTokens) add up to the
+// session's; a "step_finish" whose
 // reason is "stop" says the run ended well, and an "error" event that it
 // did not, with the error's message as the result text. A stream that ends
 // with neither ended without saying, like a claude stream with no result
 // event. opencode has no rate-limit event of its own; a provider that
 // refused the request reports it in the error's message, which
 // SessionLimited reads.
-func (opencodeBackend) consume(r *Runner, stdout io.Reader, transcript io.Writer, cost *costMeter) (*streamEnd, *RateLimit, error) {
+func (opencodeBackend) consume(r *Runner, stdout io.Reader, transcript io.Writer, cost *costMeter, usage *usageMeter) (*streamEnd, *RateLimit, error) {
 	var end *streamEnd
 	var sessionID, lastText string
 	turns := 0
@@ -1328,6 +1442,9 @@ func (opencodeBackend) consume(r *Runner, stdout io.Reader, transcript io.Writer
 		case "step_finish":
 			turns++
 			cost.add(ev.Part.Cost)
+			if ev.Part.Tokens != nil {
+				usage.add(ev.Part.Tokens.usage())
+			}
 			switch ev.Part.Reason {
 			case "stop":
 				end = &streamEnd{Subtype: "success"}

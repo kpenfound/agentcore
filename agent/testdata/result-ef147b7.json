@@ -1,0 +1,24 @@
+{
+  "name": "builder-task-12-r1",
+  "role": "builder",
+  "session_dir": "/sessions/builder-task-12-r1",
+  "transcript": "/sessions/builder-task-12-r1/transcript.jsonl",
+  "started_at": "2026-11-30T09:14:02.511Z",
+  "duration": 241000000000,
+  "exit_code": 0,
+  "claude_session_id": "3f0c2a1e-5b7d-4c8e-9a61-2d4f8b0e7c13",
+  "agent": "claude",
+  "result_text": "done",
+  "is_error": false,
+  "num_turns": 14,
+  "cost_usd": 0.8312,
+  "cost_known": true,
+  "timed_out": false,
+  "outcome": {
+    "work": {
+      "key": "task-12"
+    },
+    "status": "done"
+  },
+  "has_outcome": true
+}

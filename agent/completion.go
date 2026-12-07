@@ -83,7 +83,8 @@ type Completion struct {
 	// StructuredOutput is the schema-checked answer claude reported, as raw
 	// JSON; nil when the request had no schema.
 	StructuredOutput json.RawMessage
-	// The token counts of the turn as claude reports them.
+	// The token counts of the turn: Result.Usage's Input, Output,
+	// CacheWrite and CacheRead, zero when Result.UsageKnown is false.
 	InputTokens         int64
 	OutputTokens        int64
 	CacheCreationTokens int64
@@ -387,11 +388,10 @@ func classifyCompletion(name string, timeout time.Duration, turn *completionTurn
 	}
 	failed := res.IsError || res.ExitCode != 0
 	var structured json.RawMessage
-	var usage tokenUsage
 	var model string
 	costKnown := res.CostKnown
 	if turn.final != nil {
-		usage, model = turn.final.Usage, turn.final.Model
+		model = turn.final.Model
 		costKnown = costKnown && turn.final.CostReported
 		if so := bytes.TrimSpace(turn.final.StructuredOutput); len(so) > 0 && string(so) != "null" {
 			structured = append(json.RawMessage(nil), so...)
@@ -416,10 +416,10 @@ func classifyCompletion(name string, timeout time.Duration, turn *completionTurn
 	return &Completion{
 		Text:                res.ResultText,
 		StructuredOutput:    structured,
-		InputTokens:         usage.Input,
-		OutputTokens:        usage.Output,
-		CacheCreationTokens: usage.CacheCreation,
-		CacheReadTokens:     usage.CacheRead,
+		InputTokens:         res.Usage.Input,
+		OutputTokens:        res.Usage.Output,
+		CacheCreationTokens: res.Usage.CacheWrite,
+		CacheReadTokens:     res.Usage.CacheRead,
 		CostUSD:             res.CostUSD,
 		CostKnown:           costKnown,
 		Model:               model,

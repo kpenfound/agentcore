@@ -34,15 +34,37 @@ type SessionOutcome struct {
 	Note   string   `json:"note,omitempty"`
 }
 
+// Usage is a turn's scripted token usage. Its fields match agent.TokenUsage,
+// so agent.TokenUsage(*turn.Usage) converts it.
+type Usage struct {
+	Input      int64
+	CacheRead  int64
+	CacheWrite int64
+	Output     int64
+}
+
 // Turn describes one session. NumTurns defaults to one. SessionID is Claude's
 // session id or Codex's thread id. CostUSD is reported only by Claude. Files
 // writes workspace-relative paths (creating parents); DeleteFiles removes them.
 // Changes and Outcome are written before the scripted ending, including a wait.
+//
+// Usage, nil for none, is reported in the backend's own format: the usage
+// object of Claude's result event, or one Codex thread/tokenUsage/updated
+// notification, so the Result shows each backend's normalization:
+//   - Claude reports it only in its result event, which a TurnNeverEnds turn
+//     never sends. A TurnError turn whose Usage is all zero reads as a crashed
+//     Claude Code process, and a request with ResumeID as a resumed turn
+//     Claude does not attribute usage to; both report no usage.
+//   - Codex counts cache writes inside its input, so its Result's Input is
+//     Usage.Input+Usage.CacheWrite and its CacheWrite is 0. It reports Usage
+//     before a TurnNeverEnds wait or a TurnFailed ending, so the Result of a
+//     timed-out or failed turn keeps it.
 type Turn struct {
 	ResultText   string
 	SessionID    string
 	NumTurns     int
 	CostUSD      float64
+	Usage        *Usage
 	Outcome      *SessionOutcome
 	Files        map[string]string
 	DeleteFiles  []string
@@ -114,6 +136,9 @@ func Session(t *testing.T, backend string, turns ...Turn) *SessionFixture {
 			}
 		}
 		result := map[string]any{"type": "result", "subtype": subtype, "is_error": turn.End == TurnError, "result": turn.ResultText, "session_id": turn.SessionID, "num_turns": turn.NumTurns, "total_cost_usd": turn.CostUSD}
+		if u := turn.Usage; u != nil {
+			result["usage"] = map[string]any{"input_tokens": u.Input, "cache_read_input_tokens": u.CacheRead, "cache_creation_input_tokens": u.CacheWrite, "output_tokens": u.Output}
+		}
 		fmt.Fprintf(&script, "claude_result=%s\n", shellQuote(sessionJSON(result)))
 		fmt.Fprintf(&script, "rate_event=%s\n", shellQuote(sessionJSON(map[string]any{"type": "rate_limit_event", "rate_limit_info": map[string]any{"status": "rejected", "rateLimitType": "five_hour", "resetsAt": turn.ResetAt.Unix()}})))
 		var actions strings.Builder
@@ -129,6 +154,7 @@ func Session(t *testing.T, backend string, turns ...Turn) *SessionFixture {
 			fmt.Fprintf(&actions, "[ -n \"$session_dir\" ] || { echo 'agenttest: no session directory for outcome' >&2; exit 1; }\nprintf '%%s' %s > \"$session_dir/outcome.json\" || exit 1\n", shellQuote(sessionJSON(turn.Outcome)))
 		}
 		fmt.Fprintf(&script, "actions=%s\n", shellQuote(actions.String()))
+		fmt.Fprintf(&script, "usage_event=%s\n", shellQuote(codexUsageEvent(turn.SessionID, turn.Usage)))
 		var events strings.Builder
 		for n := 0; n < turn.NumTurns; n++ {
 			events.WriteString(sessionJSON(map[string]any{"jsonrpc": "2.0", "method": "item/completed", "params": map[string]any{"item": map[string]any{"type": "agentMessage", "phase": "final_answer", "text": turn.ResultText}}}) + "\n")
@@ -150,6 +176,25 @@ func Session(t *testing.T, backend string, turns ...Turn) *SessionFixture {
 		t.Fatal(err)
 	}
 	return f
+}
+
+// codexUsageEvent is the thread/tokenUsage/updated notification reporting u
+// as the turn's one model request, or "" for no usage. Codex's inputTokens
+// counts cached input and cache writes too.
+func codexUsageEvent(threadID string, u *Usage) string {
+	if u == nil {
+		return ""
+	}
+	breakdown := map[string]any{
+		"totalTokens":           u.Input + u.CacheRead + u.CacheWrite + u.Output,
+		"inputTokens":           u.Input + u.CacheRead + u.CacheWrite,
+		"cachedInputTokens":     u.CacheRead,
+		"cacheWriteInputTokens": u.CacheWrite,
+		"outputTokens":          u.Output,
+		"reasoningOutputTokens": 0,
+	}
+	params := map[string]any{"threadId": threadID, "turnId": sessionTurnID, "tokenUsage": map[string]any{"total": breakdown, "last": breakdown}}
+	return sessionJSON(map[string]any{"jsonrpc": "2.0", "method": "thread/tokenUsage/updated", "params": params}) + "\n"
 }
 
 func sessionJSON(v any) string {

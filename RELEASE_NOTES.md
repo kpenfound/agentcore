@@ -60,6 +60,25 @@ bursts. A sandbox in use is never removed for being idle, and `Close` stops
 the reaper and waits for a removal it had begun. Zero keeps the previous
 behaviour: sandboxes stay until `Close`.
 
+Every `Result` carries the tokens its turn used: `Usage`, an
+`agent.TokenUsage` with four disjoint counts (`Input`, `CacheRead`,
+`CacheWrite`, `Output`) and `Total()`, and `UsageKnown`. The README's
+"Token usage" section gives each backend's mapping and claude's documented
+limits. `result.json` holds them in two additive fields beside
+`cost_known`:
+
+```json
+"usage": {"input": 1200, "cache_read": 34000, "cache_write": 560, "output": 789},
+"usage_known": true
+```
+
+A `result.json` without them reads as `usage_known` false with zero counts.
+`Completion.InputTokens`, `OutputTokens`, `CacheCreationTokens` and
+`CacheReadTokens` are filled from the same usage, so a claude stream reports
+the same figures through `Complete` and `Run`. `agenttest.Turn.Usage`, an
+`*agenttest.Usage` with the same four fields, scripts a session's usage in
+each backend's stream format; nil scripts none.
+
 ## v1.2.3
 
 `Runner.NewCompleter` returns a `Completer`, whose `Complete` has

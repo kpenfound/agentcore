@@ -3,6 +3,7 @@ package sessiontest_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"os/exec"
@@ -64,12 +65,48 @@ func checkResult(t *testing.T, res *agent.Result, backend string, turn agenttest
 	} else if res.CostKnown || res.CostUSD != 0 {
 		t.Fatalf("codex cost: %+v", res)
 	}
+	want, known := wantUsage(backend, turn)
+	if res.UsageKnown != known || res.Usage != want {
+		t.Fatalf("%s usage: got %+v known=%v, want %+v known=%v", backend, res.Usage, res.UsageKnown, want, known)
+	}
+}
+
+// wantUsage is the usage a caller reads from a Result for a turn that
+// scripts Usage: Claude's as scripted, Codex's with cache writes counted in
+// Input, and none when the turn scripts none.
+func wantUsage(backend string, turn agenttest.Turn) (agent.TokenUsage, bool) {
+	if turn.Usage == nil {
+		return agent.TokenUsage{}, false
+	}
+	u := agent.TokenUsage(*turn.Usage)
+	if backend == agent.AgentCodex {
+		u.Input += u.CacheWrite
+		u.CacheWrite = 0
+	}
+	return u, true
+}
+
+// checkResultFile reads the session's result.json back and compares its
+// usage with the Result's.
+func checkResultFile(t *testing.T, dir string, res *agent.Result) {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join(dir, agent.ResultFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var written agent.Result
+	if err := json.Unmarshal(b, &written); err != nil {
+		t.Fatal(err)
+	}
+	if written.Usage != res.Usage || written.UsageKnown != res.UsageKnown || written.CostUSD != res.CostUSD || written.CostKnown != res.CostKnown {
+		t.Fatalf("result.json: %s, want %+v", b, res)
+	}
 }
 func TestSessionPaths(t *testing.T) {
 	for _, backend := range []string{agent.AgentClaude, agent.AgentCodex} {
 		for _, mode := range []string{"ordinary", "held", "restricted", "container", "sbx"} {
 			t.Run(backend+"/"+mode, func(t *testing.T) {
-				turn := agenttest.Turn{ResultText: "answer 'quoted'\n$HOME `literal` \\\" 世界", SessionID: "session-thread", NumTurns: 3, CostUSD: 0.25}
+				turn := agenttest.Turn{ResultText: "answer 'quoted'\n$HOME `literal` \\\" 世界", SessionID: "session-thread", NumTurns: 3, CostUSD: 0.25, Usage: &agenttest.Usage{Input: 1200, CacheRead: 34000, CacheWrite: 560, Output: 789}}
 				f := agenttest.Session(t, backend, turn)
 				r, req := request(t, backend)
 				use(&r, backend, f)
@@ -101,6 +138,9 @@ func TestSessionPaths(t *testing.T) {
 					t.Fatal(err)
 				}
 				checkResult(t, res, backend, turn)
+				if mode != "restricted" {
+					checkResultFile(t, req.SessionDir, res)
+				}
 				rec := f.Record(t)
 				if rec.Starts != 1 {
 					t.Fatalf("record: %+v", rec)
@@ -116,6 +156,49 @@ func TestSessionPaths(t *testing.T) {
 		}
 	}
 }
+
+// TestSessionUsage checks the usage a caller reads for scripted turns that
+// script none, are resumed, or end in an error.
+func TestSessionUsage(t *testing.T) {
+	scripted := &agenttest.Usage{Input: 10, CacheRead: 200, CacheWrite: 30, Output: 4}
+	for _, tc := range []struct {
+		name, backend, resume string
+		turn                  agenttest.Turn
+		known                 bool
+	}{
+		{name: "claude none", backend: agent.AgentClaude, turn: agenttest.Turn{CostUSD: 0.5}},
+		{name: "codex none", backend: agent.AgentCodex, turn: agenttest.Turn{}},
+		{name: "claude zero", backend: agent.AgentClaude, turn: agenttest.Turn{Usage: &agenttest.Usage{}}, known: true},
+		{name: "claude resumed", backend: agent.AgentClaude, resume: "earlier", turn: agenttest.Turn{Usage: scripted}},
+		{name: "codex resumed", backend: agent.AgentCodex, resume: "earlier", turn: agenttest.Turn{Usage: scripted}, known: true},
+		{name: "claude cost capped", backend: agent.AgentClaude, turn: agenttest.Turn{End: agenttest.TurnError, ErrorSubtype: "error_max_budget_usd", CostUSD: 2, Usage: scripted}, known: true},
+		{name: "claude crashed", backend: agent.AgentClaude, turn: agenttest.Turn{End: agenttest.TurnError, ErrorSubtype: "error_during_execution", Usage: &agenttest.Usage{}}},
+		{name: "codex failed", backend: agent.AgentCodex, turn: agenttest.Turn{End: agenttest.TurnFailed, ResultText: "scripted failure", Usage: scripted}, known: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := agenttest.Session(t, tc.backend, tc.turn)
+			r, req := request(t, tc.backend)
+			use(&r, tc.backend, f)
+			req.ResumeID = tc.resume
+			res, err := r.Run(context.Background(), req)
+			if err != nil {
+				t.Fatalf("run: %+v %v", res, err)
+			}
+			want := agent.TokenUsage{}
+			if tc.known {
+				want, _ = wantUsage(tc.backend, tc.turn)
+			}
+			if res.UsageKnown != tc.known || res.Usage != want {
+				t.Fatalf("usage: got %+v known=%v, want %+v known=%v", res.Usage, res.UsageKnown, want, tc.known)
+			}
+			if tc.backend == agent.AgentClaude && (!res.CostKnown || res.CostUSD != tc.turn.CostUSD) {
+				t.Fatalf("claude cost: %+v", res)
+			}
+			checkResultFile(t, req.SessionDir, res)
+		})
+	}
+}
+
 func TestSessionOutcomeAndFiles(t *testing.T) {
 	for _, backend := range []string{agent.AgentClaude, agent.AgentCodex} {
 		t.Run(backend, func(t *testing.T) {
@@ -185,7 +268,8 @@ func TestSessionFailures(t *testing.T) {
 func TestSessionTimeoutAndCancellation(t *testing.T) {
 	for _, backend := range []string{agent.AgentClaude, agent.AgentCodex} {
 		t.Run(backend, func(t *testing.T) {
-			f := agenttest.Session(t, backend, agenttest.Turn{End: agenttest.TurnNeverEnds})
+			turn := agenttest.Turn{End: agenttest.TurnNeverEnds, Usage: &agenttest.Usage{Input: 10, CacheRead: 200, CacheWrite: 30, Output: 4}}
+			f := agenttest.Session(t, backend, turn)
 			r, req := request(t, backend)
 			use(&r, backend, f)
 			req.Profile.Timeout = 200 * time.Millisecond
@@ -193,6 +277,16 @@ func TestSessionTimeoutAndCancellation(t *testing.T) {
 			if err != nil || res == nil || !res.TimedOut {
 				t.Fatalf("timeout: %+v, %v", res, err)
 			}
+			// Codex reported its usage before the wait and keeps it; Claude
+			// reports usage only in the result event it never sent.
+			want, known := agent.TokenUsage{}, false
+			if backend == agent.AgentCodex {
+				want, known = wantUsage(backend, turn)
+			}
+			if res.UsageKnown != known || res.Usage != want {
+				t.Fatalf("timed-out usage: %+v", res)
+			}
+			checkResultFile(t, req.SessionDir, res)
 			if f.Record(t).Starts != 1 {
 				t.Fatal("no session started")
 			}

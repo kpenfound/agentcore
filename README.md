@@ -72,6 +72,71 @@ The caller also supplies:
   | pi       | each assistant `message_end`'s cost, summed | after the response that reaches the cap    |
   | codex    | none (tokens only)                          | never: an unknown cost never reaches a cap |
 
+### Token usage
+
+Every `Result` from `Runner.Run`, `Runner.RunRestricted` and an `Enforcer`
+session's `Run` carries `Usage`, an `agent.TokenUsage`, and `UsageKnown`. The
+four counts are disjoint and mean the same on every backend:
+
+| Field        | JSON          | Counts                                              |
+|--------------|---------------|-----------------------------------------------------|
+| `Input`      | `input`       | input tokens not served from the prompt cache       |
+| `CacheRead`  | `cache_read`  | input tokens read from the prompt cache             |
+| `CacheWrite` | `cache_write` | input tokens written to the prompt cache            |
+| `Output`     | `output`      | output tokens, reasoning and thinking tokens included |
+
+`Usage.Total()` is the sum of the four. `result.json` holds them beside the
+cost:
+
+```json
+"cost_usd": 0.25,
+"cost_known": true,
+"usage": {"input": 1200, "cache_read": 34000, "cache_write": 560, "output": 789},
+"usage_known": true
+```
+
+The counts cover this invocation only: a resumed turn (`Request.ResumeID`)
+reports the tokens it used, never the conversation's running total. A turn
+that ends early through a timeout, the cost cap or the agent exiting keeps
+the counts its stream reported before it ended. A caller's cancellation
+returns no `Result`.
+
+`UsageKnown` is false, with all four counts zero, when:
+
+- the stream reported no usage: claude ended without a `result` event, a
+  codex turn received no token update, or an opencode or pi stream finished
+  no step;
+- claude's `result` event has an error subtype and all-zero usage, which is
+  what a crashed Claude Code process emits;
+- the turn is a resumed claude turn. Claude Code restores a resumed
+  session's saved totals into its `result` event, and the stream does not
+  tell this invocation's tokens apart from the restored ones;
+- the `result.json` was written without the `usage` fields.
+
+Nothing estimates a missing count. Each backend maps its own figures:
+
+| Backend  | Source in the stream                                         | Mapping |
+|----------|--------------------------------------------------------------|---------|
+| claude   | the `result` event's `usage`                                 | `input_tokens`, `cache_read_input_tokens`, `cache_creation_input_tokens` and `output_tokens` as `Input`, `CacheRead`, `CacheWrite` and `Output` |
+| codex    | each `thread/tokenUsage/updated` for this turn, its `last` breakdown summed | `Input` is `inputTokens` minus `cachedInputTokens`, `CacheRead` is `cachedInputTokens`, `Output` is `outputTokens` (which holds `reasoningOutputTokens`), `CacheWrite` is 0 |
+| opencode | each `step_finish`'s `part.tokens`, summed                   | `input`, `cache.read` and `cache.write` as reported (opencode reports `input` without cached tokens), `Output` is `output` plus `reasoning` |
+| pi       | each assistant `message_end`'s `usage`, summed               | `input`, `cacheRead`, `cacheWrite` and `output` as reported (pi's `output` holds reasoning) |
+
+Codex counts cache writes inside `inputTokens`, so they stay in `Input`. A
+codex update that restates a total the turn already counted, or that names
+another turn (`thread/resume` replays earlier turns' updates), adds nothing.
+opencode releases before 1.4.0 report an OpenAI-style provider's `output`
+with its reasoning already in it, so `Output` counts that reasoning twice.
+
+Claude documents two limits of its `usage` object
+([cost tracking](https://code.claude.com/docs/en/agent-sdk/cost-tracking)),
+and agentcore reports them as they are. The counts cover the main agent loop
+only, so tokens used inside subagents are not included. A cost-capped turn
+ends with `error_max_budget_usd`, because the runner passes
+`--max-budget-usd` when `CostCapUSD` is set, and its counts leave out the
+response that crossed the cap. A turn under either limit has `UsageKnown`
+true, with the counts claude reported.
+
 ### Run a Dagger agent
 
 Use Dagger v1.0.0-beta.31 with its matching engine. Configure the provider with
@@ -366,8 +431,9 @@ default:
   `SandboxTemplate`, `SandboxCPUs` and `SandboxMemory` are `Profile.SandboxImage`,
   `Profile.SandboxCPUs` and `Profile.SandboxMemory`.
 - **Result.** `Completion` holds `Text`, `StructuredOutput`, `InputTokens`,
-  `OutputTokens`, `CacheCreationTokens` and `CacheReadTokens` as the result
-  event's `usage` reports them, `CostUSD` and `CostKnown` (claude's own estimate
+  `OutputTokens`, `CacheCreationTokens` and `CacheReadTokens` (the turn's
+  [token usage](#token-usage) `Input`, `Output`, `CacheWrite` and
+  `CacheRead`, zero when it is unknown), `CostUSD` and `CostKnown` (claude's own estimate
   at API prices, and whether the event carried one), `Model` (the model the
   stream named as answering; empty when it named none), `Duration` (from `sbx
   exec` starting claude to its end) and `SandboxStartup` (from just before `sbx
@@ -1224,6 +1290,25 @@ func TestDraftWorkflow(t *testing.T) {
 [TestCallerWorkflow](agent/agenttest/sessiontest/workflow_test.go) also scripts
 an agent failure and checks that the caller receives `Result.IsError`, with
 no Jev request for the failed draft.
+
+`Turn.Usage` scripts the turn's [token usage](#token-usage), emitted in the
+backend's own stream format. Its fields match `agent.TokenUsage`:
+
+```go
+turn := agenttest.Turn{ResultText: "done", CostUSD: 0.25,
+	Usage: &agenttest.Usage{Input: 1200, CacheRead: 34000, CacheWrite: 560, Output: 789}}
+f := agenttest.Session(t, agent.AgentClaude, turn)
+// ... run the session with ClaudeBin: f.Bin ...
+if !result.UsageKnown || result.Usage != agent.TokenUsage(*turn.Usage) {
+	t.Fatalf("usage: %+v", result.Usage)
+}
+```
+
+A turn with nil `Usage` yields `UsageKnown` false. Each backend's rules
+apply to the scripted figures: a codex `Result` reports `Input` plus
+`CacheWrite` as `Input` and a `CacheWrite` of 0, a resumed claude turn and a
+claude `TurnError` with all-zero usage report none, and a codex turn keeps
+its usage when it times out or fails.
 
 Session starts consume turns in order and repeat the last; probes consume
 none. `Record(t)` separates sessions and probes and exposes arguments,

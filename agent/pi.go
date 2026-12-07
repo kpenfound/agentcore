@@ -61,6 +61,8 @@ import (
 //     it stopped with "error" (errorMessage says why), "length" or
 //     "aborted". Pi reports every response's cost, so a session's cost is the
 //     sum and is known — zero for a local model — once one response ended.
+//     The same usage object carries the response's tokens, summed the same
+//     way (piUsage).
 type piBackend struct{}
 
 // PiMCPAdapter is the pi package that gives ordinary pi sessions MCP support,
@@ -200,20 +202,70 @@ type piEvent struct {
 }
 
 // piMessage is a message of pi's event stream. Only an assistant message
-// carries a stop reason and a cost.
+// carries a stop reason, a cost and token counts.
 type piMessage struct {
 	Role    string `json:"role"`
 	Content []struct {
 		Type string `json:"type"`
 		Text string `json:"text"`
 	} `json:"content"`
-	StopReason   string `json:"stopReason"`
-	ErrorMessage string `json:"errorMessage"`
-	Usage        struct {
-		Cost struct {
-			Total float64 `json:"total"`
-		} `json:"cost"`
-	} `json:"usage"`
+	StopReason   string  `json:"stopReason"`
+	ErrorMessage string  `json:"errorMessage"`
+	Usage        piUsage `json:"usage"`
+}
+
+// piUsage is the usage object of one assistant response, pi-ai's Usage
+// (packages/ai/src/types.ts, https://github.com/earendil-works/pi, the
+// repository formerly badlogic/pi-mono). pi-ai normalizes every provider's
+// figures into it before pi reports them:
+//
+//   - input is the input tokens not served from the cache: each provider's
+//     mapping subtracts the cached and cache-write tokens from a prompt
+//     figure that includes them (OpenAI, OpenRouter, Google), and takes
+//     Anthropic's input_tokens, which leaves them out, as it is. input maps
+//     to Input.
+//   - output is the output tokens with reasoning included: pi-ai documents
+//     its optional reasoning field as a subset of output that output
+//     already includes. output maps to Output, and reasoning is not added.
+//   - cacheRead maps to CacheRead and cacheWrite to CacheWrite.
+//
+// A response's counts are added to the turn's usage as it ends, so a
+// session stopped part way (a timeout, the cost cap, the process exiting)
+// keeps the responses that ended. A resumed session (--session-id)
+// streams only the events of this invocation's prompt, never the restored
+// session's earlier messages, so the sum is this turn's alone. A response
+// that carries none of the four counts, and one that ended with "error"
+// or "aborted" with all four zero (pi's zero-filled usage of a request
+// the provider never answered), report nothing: a stream with no other
+// response reports no usage.
+type piUsage struct {
+	Input      *int64 `json:"input"`
+	Output     *int64 `json:"output"`
+	CacheRead  *int64 `json:"cacheRead"`
+	CacheWrite *int64 `json:"cacheWrite"`
+	Cost       struct {
+		Total float64 `json:"total"`
+	} `json:"cost"`
+}
+
+// tokens maps a response's counts onto the four types (piUsage), and says
+// whether the response reported any.
+func (m piMessage) tokens() (TokenUsage, bool) {
+	u := m.Usage
+	if u.Input == nil && u.Output == nil && u.CacheRead == nil && u.CacheWrite == nil {
+		return TokenUsage{}, false
+	}
+	count := func(n *int64) int64 {
+		if n == nil {
+			return 0
+		}
+		return *n
+	}
+	t := TokenUsage{Input: count(u.Input), CacheRead: count(u.CacheRead), CacheWrite: count(u.CacheWrite), Output: count(u.Output)}
+	if t == (TokenUsage{}) && (m.StopReason == "error" || m.StopReason == "aborted") {
+		return TokenUsage{}, false
+	}
+	return t, true
 }
 
 // text is what an assistant message said, its text parts joined.
@@ -228,7 +280,8 @@ func (m piMessage) text() string {
 }
 
 // consume reads pi's event stream. The header names the session, every
-// "turn_end" is a turn, every assistant "message_end" adds its cost, and the
+// "turn_end" is a turn, every assistant "message_end" adds its cost and
+// its tokens (piUsage), and the
 // last one that stopped says how the run ended: "stop" well, "error" not,
 // with its errorMessage as the result text, and any other reason pi ends a
 // run with ("length", "aborted") not either, named after the reason. A
@@ -237,7 +290,7 @@ func (m piMessage) text() string {
 // that stopped ended without saying, like a claude stream with no result
 // event. Pi has no rate-limit event; a provider that refused the request
 // says so in the error message, which SessionLimited reads.
-func (piBackend) consume(r *Runner, stdout io.Reader, transcript io.Writer, cost *costMeter) (*streamEnd, *RateLimit, error) {
+func (piBackend) consume(r *Runner, stdout io.Reader, transcript io.Writer, cost *costMeter, usage *usageMeter) (*streamEnd, *RateLimit, error) {
 	var end *streamEnd
 	var sessionID, lastText string
 	turns := 0
@@ -257,6 +310,9 @@ func (piBackend) consume(r *Runner, stdout io.Reader, transcript io.Writer, cost
 				return
 			}
 			cost.add(m.Usage.Cost.Total)
+			if u, ok := m.tokens(); ok {
+				usage.add(u)
+			}
 			if t := m.text(); t != "" {
 				lastText = t
 			}
