@@ -33,11 +33,11 @@ import (
 // for this session alone, and an engine on a loopback TCP address is
 // reached at that port. Either port is allowed for
 // this sandbox alone, as the caller-supplied server's is (allowHost). The
-// Dagger CLI inside is pointed at it with EnvDaggerRunnerHost.
+// Dagger CLI inside is pointed at it with EnvDaggerEngine.
 
-// EnvDaggerRunnerHost is the variable the Dagger CLI reads the address of
+// EnvDaggerEngine is the variable the Dagger CLI reads the address of
 // an engine it does not start itself from.
-const EnvDaggerRunnerHost = "_EXPERIMENTAL_DAGGER_RUNNER_HOST"
+const EnvDaggerEngine = "DAGGER_ENGINE"
 
 // DaggerInstallScript is the script that installs the Dagger CLI in the
 // sandbox. The sandbox's network policy must allow its host.
@@ -49,7 +49,7 @@ const daggerProbeTimeout = time.Minute
 
 // startDagger installs the Dagger CLI in the sandbox, unless it has the
 // profile's release already, and gives the session the engine: the address
-// it reaches the engine at, in EnvDaggerRunnerHost, and, for an engine on
+// it reaches the engine at, in EnvDaggerEngine, and, for an engine on
 // the host's loopback, the network policy rule that lets the sandbox reach
 // it.
 func (s *sandbox) startDagger(ctx context.Context) error {
@@ -68,7 +68,7 @@ func (s *sandbox) startDagger(ctx context.Context) error {
 			return err
 		}
 	}
-	s.vars = append(s.vars, envVar{EnvDaggerRunnerHost, addr})
+	s.vars = append(s.vars, envVar{EnvDaggerEngine, addr})
 	return nil
 }
 
@@ -94,15 +94,18 @@ func (s *sandbox) hasDagger(ctx context.Context, version string) bool {
 	return true
 }
 
-// daggerCLIRelease is the release `dagger version` reports, the field after
-// "dagger" in "dagger v0.20.5 (registry.dagger.io/engine:v0.20.5)
-// linux/amd64", or "" when the output is not that.
+// daggerCLIRelease is the release `dagger version` reports: the field after
+// "version:" on a line of its own, as in "version:     v1.0.0-beta.30", or
+// the field after "dagger" in "dagger v0.20.5
+// (registry.dagger.io/engine:v0.20.5) linux/amd64". It is "" when the output
+// is neither.
 func daggerCLIRelease(out string) string {
-	f := strings.Fields(out)
-	if len(f) < 2 || f[0] != "dagger" {
-		return ""
+	for _, line := range strings.Split(out, "\n") {
+		if f := strings.Fields(line); len(f) >= 2 && (f[0] == "version:" || f[0] == "dagger") {
+			return f[1]
+		}
 	}
-	return f[1]
+	return ""
 }
 
 // installDagger runs the install script inside the sandbox at one release.
