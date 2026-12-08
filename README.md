@@ -212,7 +212,7 @@ tools. Do not supply `ValidOutcomes` or `DaggerRole` for this turn.
   BearerTokenEnv: "TURN_TOKEN"}` and `Request.Env["TURN_TOKEN"]` to the
   per-turn token. Grant the variable name. The runner puts the token in a
   Dagger secret for the bridge, not the Dagger CLI environment.
-- Allow `DAGGER_CONFIG` and `agent.EnvDaggerRunnerHost`. Point them at the
+- Allow `DAGGER_CONFIG` and `agent.EnvDaggerEngine`. Point them at the
   operator's Dagger config and dedicated engine. The broker must be reachable
   from that engine. Keep project checkouts, VCS credentials, and unrelated
   services outside the engine and its network.
@@ -900,7 +900,7 @@ records its name in `procs.SandboxNameFile` meanwhile. With
 `Profile.Dagger`, it installs the Dagger CLI at `Dagger.Version` with a
 setup `sbx exec` once the sandbox exists, forwards a socket engine from a
 port on `127.0.0.1` for the session's lifetime, and sets
-`EnvDaggerRunnerHost` to the engine's address: at `host.docker.internal`
+`EnvDaggerEngine` to the engine's address: at `host.docker.internal`
 for a socket or a loopback TCP engine, and as written for a TCP engine on
 any other host. `NewSbx` prepares this kind (below).
 

@@ -112,7 +112,7 @@ echo '{"type":"result","subtype":"success","result":"ok"}'
 	deadline := time.Now().Add(10 * time.Second)
 	for addr == "" && time.Now().Before(deadline) {
 		for _, kv := range readLines(filepath.Join(dir, "agent-env.txt")) {
-			if v, ok := strings.CutPrefix(kv, EnvDaggerRunnerHost+"="); ok {
+			if v, ok := strings.CutPrefix(kv, EnvDaggerEngine+"="); ok {
 				addr = v
 			}
 		}
@@ -120,7 +120,7 @@ echo '{"type":"result","subtype":"success","result":"ok"}'
 	}
 	port, ok := strings.CutPrefix(addr, "tcp://"+containerHostAlias+":")
 	if !ok {
-		t.Fatalf("%s = %q, want tcp://%s:<port>", EnvDaggerRunnerHost, addr, containerHostAlias)
+		t.Fatalf("%s = %q, want tcp://%s:<port>", EnvDaggerEngine, addr, containerHostAlias)
 	}
 	local := net.JoinHostPort("127.0.0.1", port)
 	if got, err := echo(t, local, "ping"); err != nil || got != "ping" {
@@ -164,11 +164,11 @@ echo '{"type":"result","subtype":"success","result":"ok"}'
 	// The address reaches the session by name, with its value in the
 	// client's environment.
 	execArgs := strings.Join(lines(t, filepath.Join(dir, "sbx-exec-args.txt")), "\n") + "\n"
-	if !strings.Contains(execArgs, "--env\n"+EnvDaggerRunnerHost+"\n") {
-		t.Errorf("sbx exec does not pass %s by name:\n%s", EnvDaggerRunnerHost, execArgs)
+	if !strings.Contains(execArgs, "--env\n"+EnvDaggerEngine+"\n") {
+		t.Errorf("sbx exec does not pass %s by name:\n%s", EnvDaggerEngine, execArgs)
 	}
-	if env := lines(t, filepath.Join(dir, "sbx-exec-env.txt")); !slices.Contains(env, EnvDaggerRunnerHost+"="+addr) {
-		t.Errorf("the client's environment lacks %s=%s", EnvDaggerRunnerHost, addr)
+	if env := lines(t, filepath.Join(dir, "sbx-exec-env.txt")); !slices.Contains(env, EnvDaggerEngine+"="+addr) {
+		t.Errorf("the client's environment lacks %s=%s", EnvDaggerEngine, addr)
 	}
 }
 
@@ -196,7 +196,7 @@ echo '{"type":"result","subtype":"success","result":"ok"}'`))
 		t.Error("a setup command ran in a sandbox without Dagger")
 	}
 	for _, kv := range lines(t, filepath.Join(res.SessionDir, "agent-env.txt")) {
-		if strings.HasPrefix(kv, EnvDaggerRunnerHost+"=") {
+		if strings.HasPrefix(kv, EnvDaggerEngine+"=") {
 			t.Errorf("a session without Dagger was given an engine: %s", kv)
 		}
 	}
@@ -287,7 +287,7 @@ func TestSandboxDaggerTemplateRelease(t *testing.T) {
 			if got := readLines(filepath.Join(here, "sbx-policy.txt")); !slices.Equal(got, []string{"policy allow network --sandbox box localhost:1234"}) {
 				t.Errorf("policy calls %v", got)
 			}
-			if !slices.Contains(s.vars, envVar{EnvDaggerRunnerHost, "tcp://" + containerHostAlias + ":1234"}) {
+			if !slices.Contains(s.vars, envVar{EnvDaggerEngine, "tcp://" + containerHostAlias + ":1234"}) {
 				t.Errorf("the session was not given the engine: %v", s.vars)
 			}
 		})
@@ -356,7 +356,7 @@ func TestSandboxDaggerContainerSessionsGetDistinctPorts(t *testing.T) {
 		}
 		defer s.forward.close()
 		for _, v := range s.vars {
-			if v.name == EnvDaggerRunnerHost {
+			if v.name == EnvDaggerEngine {
 				addrs = append(addrs, v.value)
 			}
 		}
@@ -781,4 +781,18 @@ func (s *safeBuffer) String() string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.b.String()
+}
+
+func TestDaggerCLIReleaseReadsBothFormsOfDaggerVersion(t *testing.T) {
+	for out, want := range map[string]string{
+		"dagger v0.20.5 (registry.dagger.io/engine:v0.20.5) linux/amd64\n":                                "v0.20.5",
+		"version:     v1.0.0-beta.30\ncommit:      0b5f50da\ndirty:       no\nplatform:    linux/amd64\n": "v1.0.0-beta.30",
+		"a notice the CLI prints first\nversion: v1.0.0\n":                                                "v1.0.0",
+		"sh: dagger: not found\n": "",
+		"":                        "",
+	} {
+		if got := daggerCLIRelease(out); got != want {
+			t.Errorf("daggerCLIRelease(%q) = %q, want %q", out, got, want)
+		}
+	}
 }

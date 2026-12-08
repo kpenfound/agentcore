@@ -230,8 +230,8 @@ func daggerBrokerRequest(t *testing.T) Request {
 		Prompt: "read the review material", SystemPrompt: "use the review tools",
 		Profile: Profile{Agent: AgentDagger, Model: "test-model", Timeout: 15 * time.Second,
 			MCP: map[string]MCPEntry{"review": {Type: "http", URL: "http://broker.invalid/mcp", BearerTokenEnv: "TURN_BEARER"}}},
-		Env:    map[string]string{"TURN_BEARER": "fixture-token", "DAGGER_CONFIG": config, EnvDaggerRunnerHost: "container+podman://review-fixture"},
-		Grants: &Grants{Env: []string{"TURN_BEARER", "DAGGER_CONFIG", EnvDaggerRunnerHost}, Tools: []string{ToolsAll, "mcp__review"}, Mounts: []Mount{{Path: dir, Access: ReadOnly}}},
+		Env:    map[string]string{"TURN_BEARER": "fixture-token", "DAGGER_CONFIG": config, EnvDaggerEngine: "container+podman://review-fixture"},
+		Grants: &Grants{Env: []string{"TURN_BEARER", "DAGGER_CONFIG", EnvDaggerEngine}, Tools: []string{ToolsAll, "mcp__review"}, Mounts: []Mount{{Path: dir, Access: ReadOnly}}},
 	}
 }
 

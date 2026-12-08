@@ -61,7 +61,7 @@ func checkDaggerBrokerHostPolicy(env []string, workspace string) error {
 		switch name {
 		case "DAGGER_CONFIG":
 			configPath = value
-		case EnvDaggerRunnerHost:
+		case EnvDaggerEngine:
 			engine = value
 		case "DAGGER_SESSION_PORT", "DAGGER_SESSION_TOKEN":
 			return fmt.Errorf("%w: brokered Dagger turns cannot inherit a Dagger session", ErrUnsupported)
