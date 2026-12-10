@@ -419,3 +419,30 @@ func TestCodexReadOnlyHeldTurnApprovesGrantedMCP(t *testing.T) {
 		t.Errorf("result.json does not carry the diagnostic: %s, %v", data, err)
 	}
 }
+
+// TestCodexWebSearchGrantTurnsLiveSearchOn: codex gives a turn no search
+// tool unless its web_search mode is set, so a turn granted web_search is
+// started with the mode "live" and refused when the effective configuration
+// holds another, and a turn without the grant is started with "disabled".
+func TestCodexWebSearchGrantTurnsLiveSearchOn(t *testing.T) {
+	if args := codexHeldArgs([]string{"web_search"}); !slices.Contains(args, `web_search="live"`) || slices.Contains(args, `web_search="disabled"`) {
+		t.Errorf("a turn granted web_search is started with %v, want web_search=\"live\"", args)
+	}
+	if args := codexHeldArgs([]string{"apply_patch"}); !slices.Contains(args, `web_search="disabled"`) || slices.Contains(args, `web_search="live"`) {
+		t.Errorf("a turn without web_search is started with %v, want web_search=\"disabled\"", args)
+	}
+	config, origins := codexConfigAnswer([]string{"web_search"})
+	setDotted(config, "web_search", "disabled")
+	var cfg codexEffectiveConfig
+	data, err := json.Marshal(map[string]any{"config": config, "origins": origins})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(data, &cfg); err != nil {
+		t.Fatal(err)
+	}
+	err = validateCodexSettings(cfg, codexHeldSettings([]string{"web_search"}))
+	if err == nil || !strings.Contains(err.Error(), `effective setting "web_search" is disabled, want "live"`) {
+		t.Errorf("a granted turn whose effective search mode is disabled was answered %v", err)
+	}
+}
