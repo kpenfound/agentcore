@@ -724,7 +724,7 @@ builder: grant cannot be enforced: agent "opencode" cannot hold a writable turn 
   | `apply_patch` | Codex's file editing. No setting removes it: without it the turn runs in `--sandbox read-only` with `approval_policy="never"`, where every patch is rejected |
   | `shell` | the `shell_tool` feature, which gates every form of Codex's shell (`unified_exec` only chooses the form, and Codex keeps it on whatever its configuration says) |
   | `update_plan` | `tools.update_plan.enabled` |
-  | `web_search` | `web_search="disabled"` and the `web_search_request`, `web_search_cached` and `standalone_web_search` features |
+  | `web_search` | the `web_search` mode, `"live"` when granted and `"disabled"` when not, and the `web_search_request`, `web_search_cached` and `standalone_web_search` features |
   | `view_image` | the `view_image` feature |
   | `image_generation` | the `image_generation` feature |
 
@@ -742,8 +742,10 @@ builder: grant cannot be enforced: agent "opencode" cannot hold a writable turn 
   turn whose grant names built-in tools is given `approval_policy="never"`,
   `agents.enabled=false`, `orchestrator.mcp.enabled=false` and
   `tools.experimental_request_user_input.enabled=false`, plus
-  `tools.update_plan.enabled=false` and `web_search="disabled"` when those
-  tools are not granted. Before the model starts, `codex features list` and
+  `tools.update_plan.enabled=false` when `update_plan` is not granted and
+  `web_search="disabled"` when `web_search` is not. A turn granted
+  `web_search` is given `web_search="live"`: Codex gives a turn no search
+  tool unless the mode is set. Before the model starts, `codex features list` and
   `codex mcp list --json` run where the turn will run, the way opencode's
   inventory does. Every feature reported enabled is switched off with
   `-c features.<name>=false` unless a granted tool keeps it, Codex reports

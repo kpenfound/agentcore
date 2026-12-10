@@ -22,8 +22,10 @@ import (
 //     read-only sandbox, where every patch and shell command is rejected.
 //     That sandbox would hold the shell too, so shell without apply_patch
 //     is refused: codex's shell writes files.
-//   - update_plan is tools.update_plan.enabled, web_search the web_search
-//     mode.
+//   - update_plan is tools.update_plan.enabled.
+//   - web_search is the web_search mode: "live" when granted and
+//     "disabled" when not. Codex gives a turn no search tool unless the
+//     mode is set, so a grant sets it and does not rely on codex's default.
 //
 // Delegation is off (agents.enabled, orchestrator.mcp.enabled) and
 // approvals are never asked for, whatever the turn is granted. codex's app
@@ -83,10 +85,11 @@ func codexHeldSettings(tools []string) []codexSetting {
 	if !slices.Contains(tools, "update_plan") {
 		settings = append(settings, codexSetting{"tools.update_plan.enabled", "false"})
 	}
-	if !slices.Contains(tools, "web_search") {
-		settings = append(settings, codexSetting{"web_search", `"disabled"`})
+	search := `"disabled"`
+	if slices.Contains(tools, "web_search") {
+		search = `"live"`
 	}
-	return settings
+	return append(settings, codexSetting{"web_search", search})
 }
 
 // codexEffectiveConfig is codex's answer to config/read: the effective
