@@ -15,7 +15,7 @@ type fakeAgent struct {
 	answer string
 	id     string
 	cost   float64
-	// noCost makes the session report no cost, the way codex does.
+	// noCost gives the session an unknown cost, like an unpriced codex turn.
 	noCost bool
 	err    error
 	req    AgentRequest

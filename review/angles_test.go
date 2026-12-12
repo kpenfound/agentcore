@@ -22,7 +22,7 @@ import (
 type fakeAngleAgent struct {
 	expect int
 	fail   map[string]error
-	// noCost names the sessions that report no cost, the way codex does.
+	// noCost names sessions with unknown costs, such as unpriced codex turns.
 	noCost map[string]bool
 	// answeredBy names the provider and model a session says answered it.
 	answeredBy map[string][2]string

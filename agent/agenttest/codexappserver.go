@@ -105,8 +105,9 @@ type CodexAppServerScript struct {
 	// of "initialize", "skills/extraRoots/set", "config/read",
 	// "thread/start", "thread/resume" or
 	// "turn/start" (whichever of thread/start and thread/resume the
-	// client actually sends). Left empty, the fake answers every step it
-	// reaches.
+	// client actually sends). "turn/completed" exits after Actions instead
+	// of waiting for stdin to close. Left empty, the fake answers every
+	// step it reaches.
 	ExitBefore string `json:"exitBefore,omitempty"`
 
 	// InitializeResult is initialize's answer. Left nil, it answers with
@@ -129,6 +130,8 @@ type CodexAppServerScript struct {
 	// unless ResumeID or ResumeError is set.
 	ThreadID    string         `json:"threadID,omitempty"`
 	ThreadError *CodexRPCError `json:"threadError,omitempty"`
+	// Model, when set, names the model in thread/start and thread/resume answers.
+	Model string `json:"model,omitempty"`
 	// ResumeID and ResumeError, whichever is set, override ThreadID and
 	// ThreadError for thread/resume only.
 	ResumeID    string         `json:"resumeID,omitempty"`
@@ -483,7 +486,11 @@ func RunCodexAppServer() int {
 		drain()
 		return 0
 	}
-	respond(msg.ID, map[string]any{"thread": map[string]any{"id": threadID}}, nil)
+	thread := map[string]any{"thread": map[string]any{"id": threadID}}
+	if script.Model != "" {
+		thread["model"] = script.Model
+	}
+	respond(msg.ID, thread, nil)
 	for _, n := range script.ThreadNotify {
 		notify(n.Method, n.Params)
 	}
@@ -540,7 +547,9 @@ func RunCodexAppServer() int {
 			}
 		}
 	}
-	drain()
+	if script.ExitBefore != "turn/completed" {
+		drain()
+	}
 	return 0
 }
 

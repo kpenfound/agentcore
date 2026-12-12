@@ -44,8 +44,9 @@ type Usage struct {
 }
 
 // Turn describes one session. NumTurns defaults to one. SessionID is Claude's
-// session id or Codex's thread id. CostUSD is reported only by Claude. Files
-// writes workspace-relative paths (creating parents); DeleteFiles removes them.
+// session id or Codex's thread id. Claude reports CostUSD. For Codex, the
+// runner derives cost from Usage when Runner.TokenPrices prices the model.
+// Files writes workspace-relative paths (creating parents); DeleteFiles removes them.
 // Changes and Outcome are written before the scripted ending, including a wait.
 //
 // Usage, nil for none, is reported in the backend's own format: the usage

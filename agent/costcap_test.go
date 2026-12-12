@@ -234,8 +234,40 @@ func readArgs(t *testing.T, dir string) []string {
 	return strings.Split(strings.TrimSuffix(string(b), "\n"), "\n")
 }
 
-// An unknown cost never reaches the cap: codex reports tokens and no cost,
-// and a claude turn killed before its result event reported none.
+func TestTokenPricesLeaveReportedCostsAlone(t *testing.T) {
+	for _, test := range []struct {
+		agent, body string
+		usd         float64
+	}{
+		{AgentClaude, claudeUsageStream, 0.0123},
+		{AgentOpenCode, opencodeSteps.header + opencodeSteps.steps + opencodeSteps.last, 1.05},
+		{AgentPi, piSteps.header + piSteps.steps + piSteps.last, 1.05},
+	} {
+		t.Run(test.agent, func(t *testing.T) {
+			runner := newRunner(t, "")
+			runner.TokenPrices = codexTestPrices
+			switch test.agent {
+			case AgentClaude:
+				runner.ClaudeBin = fakeClaude(t, test.body)
+			case AgentOpenCode:
+				runner.OpenCodeBin = fakeOpenCode(t, test.body)
+			case AgentPi:
+				runner.PiBin = fakePi(t, test.body)
+			}
+			profile := Profile{Name: "builder", Agent: test.agent, Model: "gpt-5", Timeout: time.Minute}
+			res, err := runner.Run(context.Background(), Request{Name: "reported", Profile: profile, Workspace: fakeWorkspace{dir: t.TempDir()}, Prompt: "TASK"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if res.IsError || !res.UsageKnown || !res.CostKnown || res.CostDerived || res.CostUSD != test.usd {
+				t.Fatalf("want reported cost $%v: %+v", test.usd, res)
+			}
+		})
+	}
+}
+
+// An unknown cost never reaches the cap, whether the codex model has no
+// price or a claude turn ends before its result event.
 func TestCostCapUnknownCostIsNotTheCap(t *testing.T) {
 	res := capRun(t, AgentCodex, `
 echo '{"jsonrpc":"2.0","method":"item/completed","params":{"item":{"id":"item_0","type":"agentMessage","text":"done"}}}'

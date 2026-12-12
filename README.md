@@ -59,18 +59,41 @@ The caller also supplies:
   is sent. A Codex profile without skills never calls the preparer and sends
   no such request.
 - An optional `CostCapUSD` on the request (zero is no cap). The runner stops
-  the turn once the known cost its stream reports reaches the cap, and checks
+  the turn once its known cost reaches the cap, and checks
   the final cost when the turn ends; either way the result has `CostCapped`
   set, `ErrorSubtype` `cost_cap`, the cost observed until then in `CostUSD`,
   and a result file. The caller's cancellation returns an error and no
-  result. Each backend reports cost its own way:
+  result. An unknown cost never reaches the cap.
 
-  | Backend  | Cost in the stream                          | Stopped in flight                          |
+  | Backend  | Session cost                                | Stopped in flight                          |
   |----------|---------------------------------------------|--------------------------------------------|
   | claude   | running total in each `result` event        | by claude itself, given `--max-budget-usd` |
   | opencode | each `step_finish`'s `part.cost`, summed    | after the step that reaches the cap        |
   | pi       | each assistant `message_end`'s cost, summed | after the response that reaches the cap    |
-  | codex    | none (tokens only)                          | never: an unknown cost never reaches a cap |
+  | codex    | derived from usage and `Runner.TokenPrices` | at the token update that reaches the cap   |
+
+### Price codex sessions
+
+Set `Runner.TokenPrices` to the prices you pay in USD per million tokens.
+Each figure in `agent.TokenPrice` should be finite and nonnegative.
+
+```go
+runner.TokenPrices = map[string]agent.TokenPrice{
+	"example-model": {Input: 2, CachedInput: 0.20, Output: 8},
+}
+```
+
+The runner looks up the exact `model` in the `thread/start` or `thread/resume`
+answer, using `Profile.Model` only when the answer names none. `Result.Model`
+shows the name even if the lookup misses. With a nil or empty table it stays
+empty. There are no default prices.
+
+At each token update the runner multiplies this invocation's `Usage.Input`,
+`Usage.CacheRead` and `Usage.Output` by `Input`, `CachedInput` and `Output`
+respectively, then divides the sum by 1,000,000. It sets `Result.CostUSD`,
+`CostKnown` and `CostDerived`. A missing model, price or usage leaves the cost
+unknown. `result.json` includes `"cost_derived": true` only for a derived cost.
+Other backends ignore the table.
 
 ### Token usage
 

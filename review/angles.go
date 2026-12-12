@@ -85,7 +85,7 @@ type AngleRun struct {
 	// into findings is the judge's job (judge.go), not this file's.
 	Answer string `json:"answer,omitempty"`
 	// Turns is how many turns the session took and CostUSD what it cost,
-	// when the CLI reported one; CostUnknown says it reported none.
+	// when known. CostUnknown is the inverse of AgentResult.CostKnown.
 	Turns       int     `json:"turns,omitempty"`
 	CostUSD     float64 `json:"cost_usd,omitempty"`
 	CostUnknown bool    `json:"cost_unknown,omitempty"`

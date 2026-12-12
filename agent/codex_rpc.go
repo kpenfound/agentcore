@@ -27,6 +27,8 @@ var codexRPCClientInfo = map[string]any{"clientInfo": map[string]string{"name": 
 type codexRPCTurn struct {
 	Cwd          string
 	Model        string
+	TokenPrices  map[string]TokenPrice
+	Cost         *costMeter
 	SystemPrompt string
 	Prompt       string
 	Restricted   bool
@@ -253,6 +255,8 @@ type codexConversation struct {
 	// token counts into as they arrive, so a turn that ends interrupted,
 	// failed or with an error keeps them.
 	usage *usageMeter
+	cost  *costMeter
+	price TokenPrice
 	// tokens is the turn's token accounting; see recordTokenUsage.
 	tokens codexTurnTokens
 }
@@ -591,6 +595,9 @@ func (c *codexConversation) countTokens(u codexTokenUsageUpdate) {
 	c.tokens.counted[u.TokenUsage.Total] = true
 	c.tokens.sum = c.tokens.sum.add(req)
 	c.usage.set(c.tokens.sum)
+	if c.cost != nil && c.usage.known {
+		c.cost.total(c.price.cost(c.usage.usage))
+	}
 }
 
 // codexMCPStartupMethod reports one MCP server's startup: "starting",
@@ -759,6 +766,9 @@ func codexRPCRun(stdin io.WriteCloser, stdout io.Reader, transcript io.Writer, t
 
 // run is codexRPCRun's conversation, from initialize to turn/completed.
 func (c *codexConversation) run(turn codexRPCTurn, stop <-chan struct{}) (*codexRPCOutcome, error) {
+	if len(turn.TokenPrices) > 0 {
+		turn.Cost.model = turn.Model
+	}
 	if _, err := c.call("initialize", codexRPCClientInfo); err != nil {
 		return nil, err
 	}
@@ -800,6 +810,7 @@ func (c *codexConversation) run(turn codexRPCTurn, stop <-chan struct{}) (*codex
 		return nil, err
 	}
 	var started struct {
+		Model  json.RawMessage `json:"model"`
 		Thread struct {
 			ID string `json:"id"`
 		} `json:"thread"`
@@ -808,6 +819,15 @@ func (c *codexConversation) run(turn codexRPCTurn, stop <-chan struct{}) (*codex
 		return nil, fmt.Errorf("%s: decode response: %w", method, err)
 	}
 	c.threadID = started.Thread.ID
+	if len(turn.TokenPrices) > 0 {
+		var model string
+		if json.Unmarshal(started.Model, &model) == nil && model != "" {
+			turn.Cost.model = model
+		}
+		if price, ok := turn.TokenPrices[turn.Cost.model]; ok && turn.Cost.model != "" {
+			c.cost, c.price = turn.Cost, price
+		}
+	}
 
 	result, err = c.call("turn/start", map[string]any{
 		"threadId": c.threadID,

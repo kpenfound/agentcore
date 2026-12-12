@@ -9,7 +9,8 @@ import (
 
 // Event describes caller-defined activity. Kind, role, stage, phase and outcome
 // are opaque strings with no workflow interpretation. Publishers own their
-// input; each subscriber receives its own copy of Work.Tags.
+// input; each subscriber receives its own copy of Work.Tags. CostKnown
+// includes costs derived from codex usage when the caller priced the model.
 type Event struct {
 	Work      work.Ref `json:"work"`
 	Kind      string

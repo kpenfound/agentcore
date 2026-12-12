@@ -77,14 +77,11 @@ type Request struct {
 	// retry runs fresh, while pi starts a new session under that id with
 	// no earlier context.
 	ResumeID string
-	// CostCapUSD, when above zero, is the most the session may cost: the
-	// runner stops it once the known cost its stream reports reaches this
-	// many dollars, and a session that ends with a known cost at or over
-	// it is reported as capped too (Result.CostCapped). Zero is no cap. A
-	// cost the backend does not report never reaches the cap: codex's app
-	// server records token counts in the transcript
-	// (thread/tokenUsage/updated) but never prices them, so this cap stays
-	// inert and no codex session is ever stopped by it.
+	// CostCapUSD stops a session once its known cost reaches this many
+	// dollars. A session that ends with a known cost at or over the cap
+	// is reported as capped too (Result.CostCapped). Zero is no cap.
+	// For codex the runner derives the cost at each token update when
+	// Runner.TokenPrices prices the model. An unknown cost never caps a turn.
 	CostCapUSD float64
 	// CallerMCP is the one MCP server a restricted turn may use, which the
 	// caller serves over streamable HTTP. Only RunRestricted accepts it, on
@@ -125,13 +122,13 @@ type Result struct {
 	ErrorSubtype string  `json:"error_subtype,omitempty"`
 	NumTurns     int     `json:"num_turns"`
 	CostUSD      float64 `json:"cost_usd"`
-	// CostKnown says whether the stream reported any cost at all: claude
-	// reports the cost in the result event of its stream alone, so a
-	// session killed before it emitted one has no cost at all rather than
-	// a cost of zero, and codex reports tokens but never a cost. Nothing
-	// derives one. Opencode and pi report each step's cost as it ends, so
-	// a session stopped part way has the cost of the steps it finished.
+	// CostKnown says whether the agent reported a cost or the runner
+	// derived one from codex's Usage and Runner.TokenPrices. Claude reports
+	// cost only in its result event. Opencode and pi report each step's
+	// cost as it ends, so a stopped session keeps the cost of finished steps.
 	CostKnown bool `json:"cost_known"`
+	// CostDerived says the runner computed CostUSD from tokens and prices.
+	CostDerived bool `json:"cost_derived,omitempty"`
 	// CostCapped says the known cost reached Request.CostCapUSD: the
 	// runner stopped the session for it, or it ended with a final cost at
 	// or over the cap. ErrorSubtype is SubtypeCostCap, and CostUSD is the
@@ -226,6 +223,10 @@ type Runner struct {
 	// CodexBin is the codex executable, run for a role whose agent is
 	// codex. Default "codex".
 	CodexBin string
+	// TokenPrices prices codex sessions by exact model name. With a nonempty
+	// table, Result.Model names the model from thread/start or thread/resume,
+	// or Profile.Model when the answer names none, even if it has no price.
+	TokenPrices map[string]TokenPrice
 	// OpenCodeBin is the opencode executable, run for a role whose agent
 	// is opencode. Default "opencode".
 	OpenCodeBin string
@@ -601,6 +602,8 @@ func (r *Runner) runTurn(ctx context.Context, req Request, kind turnKind) (*Resu
 
 	res.RateLimit = limit
 	res.CostUSD, res.CostKnown = cost.usd, cost.known
+	res.Model = cost.model
+	res.CostDerived = cost.known && cost.model != ""
 	res.Usage, res.UsageKnown = usage.usage, usage.known
 	if final != nil {
 		res.ClaudeID = final.SessionID
