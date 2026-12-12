@@ -532,8 +532,9 @@ func (claudeBackend) consume(r *Runner, stdout io.Reader, transcript io.Writer, 
 // mcpServer/startupStatus/updated and turn/completed; an error it returns — an "error" notification, a failed
 // turn, or an error response to thread/start, thread/resume or turn/start
 // — becomes the session's result text, with no other subtype than
-// "error": codex reports tokens (thread/tokenUsage/updated), not a cost,
-// so Request.CostCapUSD never stops a codex session. Request.ResumeID
+// "error". When Runner.TokenPrices prices the model, each counted
+// thread/tokenUsage/updated gives a running cost that can stop the turn
+// at Request.CostCapUSD. Request.ResumeID
 // continues the thread through thread/resume (Restricted.FollowUp is true
 // for codex), and the session id a later round resumes is thread.id from
 // whichever of thread/start or thread/resume answered.
@@ -669,6 +670,8 @@ func (codexBackend) consumeStdin(r *Runner, req Request, paths sessionPaths, std
 	turn := codexRPCTurn{
 		Cwd:          req.workDir(),
 		Model:        req.Profile.Model,
+		TokenPrices:  r.TokenPrices,
+		Cost:         cost,
 		SystemPrompt: req.SystemPrompt,
 		Prompt:       req.Prompt,
 		Restricted:   paths.restricted,

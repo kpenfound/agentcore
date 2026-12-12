@@ -27,9 +27,9 @@ type AgentResult struct {
 	ID string
 	// Text is the session's last message, which is what it was asked for.
 	Text string
-	// Turns is how many turns it took, and CostUSD what it cost when the
-	// CLI reported one, which CostKnown says: codex reports none, so its
-	// cost is unknown rather than zero.
+	// Turns is how many turns it took. CostKnown says whether CostUSD is
+	// known, including a cost derived from codex usage when the caller
+	// priced the model.
 	Turns     int
 	CostUSD   float64
 	CostKnown bool

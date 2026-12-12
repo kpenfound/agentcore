@@ -24,12 +24,25 @@ func validCostCap(usd float64) error {
 	return nil
 }
 
-// costMeter is what a running turn is known to have cost so far. A
-// backend's consume reports every cost its stream carries, in the form the
-// backend reports it (add for a step's cost, total for a running total),
-// and the meter stops the turn once a known cost reaches the cap. A stream
-// that carries no cost leaves it unknown, which never reaches the cap.
+// TokenPrice is what one model charges, in USD per million tokens.
+// Each figure is expected to be finite and not negative.
+type TokenPrice struct {
+	Input       float64 // input not served from the cache (TokenUsage.Input)
+	CachedInput float64 // input read from the cache (TokenUsage.CacheRead)
+	Output      float64 // output, reasoning included (TokenUsage.Output)
+}
+
+func (price TokenPrice) cost(usage TokenUsage) float64 {
+	return (float64(usage.Input)*price.Input +
+		float64(usage.CacheRead)*price.CachedInput +
+		float64(usage.Output)*price.Output) / 1_000_000
+}
+
+// costMeter stops the turn once its reported or derived cost reaches the
+// cap. Without a reported cost or priced codex usage the cost stays unknown.
 type costMeter struct {
+	// model is the codex model looked up in Runner.TokenPrices.
+	model string
 	// cap is Request.CostCapUSD; zero is no cap.
 	cap float64
 	// stop cancels the running turn; called once, when the cap is reached.
@@ -48,8 +61,8 @@ func (m *costMeter) add(usd float64) {
 	m.observe(m.usd + usd)
 }
 
-// total records the session's cost so far, for a backend whose events
-// carry a running total (claude's result event).
+// total records the cost so far from claude's result event or codex's
+// token usage at the caller's prices.
 func (m *costMeter) total(usd float64) {
 	if !validCost(usd) {
 		return

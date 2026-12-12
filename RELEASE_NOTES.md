@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+`Runner.TokenPrices` maps codex model names to `agent.TokenPrice` figures in
+USD per million tokens. For a priced model, the runner derives `CostUSD` from
+this invocation's token usage, sets `CostKnown` and `CostDerived`, and stops
+the turn when the cost reaches `Request.CostCapUSD`. With a nonempty table,
+`Result.Model` names the model from `thread/start` or `thread/resume`, or
+`Profile.Model` if the answer names none.
+
 `AgentDagger` runs native Dagger agents through `Runner.Run`. Leave `Sandbox`
 empty and use Dagger's provider configuration or set `Profile.Model` for the
 turn. A standalone turn can compose trusted expertise from a pinned Git

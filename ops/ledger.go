@@ -22,11 +22,10 @@ type LedgerEntry struct {
 	Session string    `json:"session"`
 
 	Turns int `json:"turns"`
-	// CostUSD is what the session cost, when the agent reported a cost.
-	// CostUnknown says it reported none: the session ran and is counted,
-	// but its cost is not zero, it is not known, and no total it is part
-	// of is complete. An entry written before the field was recorded reads
-	// as known.
+	// CostUSD is the reported cost or, for a codex model the caller priced,
+	// the cost derived from its token usage. CostUnknown marks a session
+	// that counts toward session totals but whose cost is unknown. A missing
+	// cost_unknown field reads as a known cost.
 	CostUSD      float64 `json:"cost_usd"`
 	CostUnknown  bool    `json:"cost_unknown,omitempty"`
 	DurationMS   int64   `json:"duration_ms"`

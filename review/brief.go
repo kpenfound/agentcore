@@ -67,9 +67,8 @@ type Brief[R Reference] struct {
 	Excluded []ExcludedFile `json:"excluded,omitempty"`
 	// SessionID is the distiller session's own id, which is what a later
 	// session would be resumed from, and CostUSD what that session cost
-	// when the CLI reported a cost (AgentResult.CostUSD): what the factory
-	// counts against its budgets, since the distiller is no session of its
-	// own runner. CostUnknown says the CLI reported none.
+	// when known (AgentResult.CostUSD). The factory counts it against its
+	// budgets. CostUnknown is the inverse of AgentResult.CostKnown.
 	SessionID   string  `json:"session_id,omitempty"`
 	CostUSD     float64 `json:"cost_usd,omitempty"`
 	CostUnknown bool    `json:"cost_unknown,omitempty"`
