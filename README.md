@@ -101,12 +101,14 @@ If the probe fails or cannot confirm readiness, the runner uses the ordinary
 task command. When the supervisor is unavailable or its launch record is
 lost, the launch boundary stays unknown.
 
-These placements leave the exit boundary unknown. Process notifications
-and waits confirm exit, and their delivery can follow exit by an arbitrary
-delay. Reports retain established launch timestamps and independent call
-observations. The runner's `Result.StartedAt` and `Result.Duration` measure
-its broader lifecycle. Timing outcomes follow the runner's decision,
-including cancellation with a caller-supplied cause.
+For both backends, all three placements leave `Session.EndedAt` unset
+and report unknown session coverage. Process notifications and waits
+confirm exit, and their delivery can follow exit by an arbitrary delay.
+Reports retain observed launch timestamps and independent call
+observations. Use `Result.StartedAt` and `Result.Duration` for the broader
+runner lifecycle. Timing outcomes follow the runner's decision, including
+cancellation with a caller-supplied cause. See the
+[offline execution clock checks](agent/testdata/execution-clock/README.md).
 
 Read `SessionCoverage`, `ModelCoverage` and `ToolCoverage` separately.
 `complete` session coverage requires both boundaries on the execution clock.
@@ -117,27 +119,26 @@ Calls can overlap. Complete call coverage and measured zero both require
 authoritative accounting for the invocation's full set of calls. Treat
 the residual session time as unknown when call coverage is incomplete.
 
-**Claude Code.** Agentcore reports session timing and leaves model and
-tool coverage unknown on the host, under confinement and in sbx. It
-preserves the CLI's export settings and opens no collector for the
-invocation. Collection would require an enforceable private route and
-disabled content capture through the CLI's exit flush. The effective
-settings can depend on generic and per-signal OTLP settings, proxies,
-beta tracing, user settings, local files and drop-ins, OS policy, policy
-helpers, cached or refreshed server policy, and Enterprise Admin Console
-settings. The supported placements lack a guarantee that covers all of
-these sources. [Claude telemetry precedence](https://code.claude.com/docs/en/monitoring-usage#how-managed-settings-lock-the-otlp-destination) · [Managed settings](https://code.claude.com/docs/en/managed-settings)
+**Claude Code.** Model and tool coverage is unknown on the host, under
+confinement and in sbx. Agentcore preserves the CLI's export settings and
+opens no collector. Private collection requires control of the effective
+route and content settings through the CLI's exit flush. The host
+environment and confinement grants leave managed policy in effect.
+Claude can use cached policy at startup and fetch changes during a run.
+An Enterprise Admin Console collector can override local OTLP settings.
+[Claude telemetry precedence](https://code.claude.com/docs/en/monitoring-usage#how-managed-settings-lock-the-otlp-destination) · [Server-managed settings](https://code.claude.com/docs/en/server-managed-settings#fetch-and-caching-behavior)
 
 The offline Claude fixture has a private exporter with no managed policy
 sources. It exercises timed `api_request` events for individual tries,
-including stopped and retried responses as documented for 2.1.353.
+including the behavior documented in the 2.1.349 release notes for
+stopped and retried responses. The fixture identifies itself as 2.1.353.
 `api_error` can describe retry exhaustion and does not establish one
 try, even when it reports an attempt count of one. Retry-inclusive and
 ambiguous `llm_request` spans belong in `LogicalRequests`. Only an
 unambiguous single-try span can supply an interval in `Calls`.
 `tool.execution` measures the tool body separately from permission.
 Batched exports can omit observations at forced exit.
-[Claude monitoring](https://code.claude.com/docs/en/monitoring-usage#traces-beta) · [Claude Code releases](https://code.claude.com/docs/en/changelog)
+[Claude monitoring](https://code.claude.com/docs/en/monitoring-usage#traces-beta) · [Claude Code 2.1.349 release notes](https://github.com/anthropics/claude-code/blob/v2.1.353/CHANGELOG.md#21349)
 
 **Codex.** Call extraction supports 0.136.0 and 0.162.1 on the host, under
 confinement and in sbx. Rollout inference events can establish provider
