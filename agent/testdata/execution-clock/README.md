@@ -1,10 +1,281 @@
-# Execution clock and Claude privacy evidence
+# Execution clock and provider timing evidence
 
-The timing prerequisite remains open. The Linux probes show that perf can
-date an exec and the exits of individual threads under specific kernel
-policies. macOS and real sbx guests still need measurements. Agentcore leaves
-the session exit unset on every placement. Production Claude call timing
-also remains unknown on every placement.
+## Interim Osmia and Apiary handoff
+
+Apiary declares the Osmia service on `ilus` with Codex profiles and `sbx`.
+The live execution path and active fleet inventory remain unverified. The
+manager opened an owner card to identify an existing inventory source or an
+operator who can supply it. Production source selection requires that
+inventory. Both consumers have yet to acknowledge the same timing contract.
+
+| Path | Repository evidence reported by the manager | Operational evidence needed |
+| --- | --- | --- |
+| Osmia service | `services/osmia/config/config.toml` declares Codex profiles and `sbx`. The `osmia sandbox build` recipe saves `osmia:latest` and checks for Codex 0.136.0 or later. The turn-scoped Osmia HTTP MCP endpoint is exposed to the guest through the sandbox host. | Confirm the effective profile and placement, worker and guest OS and architecture, template and immutable image identity, and resolved `codex app-server` path, executable identity and installed build. Confirm the effective MCP route, execution clock and policy, process observation and filesystem grants, and private writable storage with cleanup on success, failure and interruption. |
+| Fleet | The fleet client loads its local config and runner. The host runner uses the worker's turn endpoint, and the fleet client forwards managed MCP calls to the service. The checked-in fleet result type carries no session or call timing fields. See Osmia's `cmd/osmia/main.go`, `internal/fleet/client.go` and `internal/fleet/fleet.go`. | Confirm the active worker classes or confirm there are none. For each active class, obtain the client revision, deployment facts listed for the service, effective MCP route, and evidence of which timing fields the deployed client can return. |
+| Inactive, historical and other placements | Agentcore supports host, Linux Landlock, macOS Seatbelt and `sbx` launch paths. | Distinguish inactive classes from active classes with unknown details. Treat historical reports lacking quality metadata as unknown. |
+
+Use service health and connected-client records to identify effective
+placements and active classes. Fill in the remaining fields from deployed
+configuration and existing operational observations. A readiness floor,
+source checkout, local CLI or fake engine cannot establish the running build
+or runtime coverage.
+
+## Codex session source by placement
+
+The current runner has no usable session denominator. The source assessment
+of `19d5b0c` records a sample taken before successful process start or guest
+spawn, with no upper launch bound and no observed exit. Successful spawn
+confirms the child and leaves the start time uncertain.
+The Linux probes below establish policy-dependent feasibility.
+
+On Linux, favor a direct execution-clock source if the deployed policy already
+provides reliable successful exec and process exit timestamps. Otherwise,
+evaluate the existing guest supervisor path in sbx or a process observer on
+the execution host. Check availability of `/bin/sh`, `/usr/bin/python3`
+and the required process observations under the existing guest grants
+before choosing the supervisor. Establish the direct child and successful
+exec of the resolved CLI. Use a spawn operation with a verified exec error
+channel and an invocation-scoped app-server handshake to disambiguate a
+wrapper or intermediate executable where needed. Date launch inside the same
+guest or host as the CLI. The sbx client, version and shell probes, wrappers
+and exit status on the host do not date the guest CLI. A helper must preserve
+existing grants, process interruption and the ordinary launch if timing
+cannot be enabled before dispatch. Keep valid call evidence when launch or
+exit timing is unavailable.
+
+On a confirmed Landlock worker, validate the observer and storage under the
+worker's actual profile. The placement decision for Seatbelt is to use the
+established direct `sandbox-exec` launch with the generated profile and keep
+unsupported timing unknown. Dagger can verify profile and launch wiring.
+macOS kernel enforcement is outside that verification. If an active
+Seatbelt worker needs a launch change whose safety depends on real kernel
+verification, block that change. The owner must identify a supported
+placement or revise the affected delivery requirement. Apply the same
+escalation to any required worker without private collection or usable
+session timing. An unknown-only report supplies no denominator to Grafana.
+
+## Codex call evidence
+
+The extractor recognizes Codex 0.136.0 and 0.162.1. These are source and
+fixture capabilities. Runtime coverage depends on the installed build and
+which events survive that invocation.
+
+| Signal | 0.136.0 and 0.162.1 evidence | Coverage limit |
+| --- | --- | --- |
+| Model requests | Pair rollout inference start with completion, failure or cancellation on the inference call ID. Scope to the current root turn and its subagents. Both rollout writers sample Unix milliseconds from `SystemTime::now()`. | Missing or ambiguous pairs leave the interval unavailable. Token updates, message events and time to first token do not supply a boundary. |
+| Native execution | Prefer paired runtime boundaries. The 0.136.0 command runtime end can anchor a matching execution duration. In 0.162.1 the compatibility end can carry an item timestamp. A matching unified-exec startup marker can anchor its runtime duration. App-server command durations can survive with neither execution boundary. | Dispatch and item lifetime can precede execution. Retain a verified duration alone when the execution anchor is missing. |
+| MCP execution | The approved-call path measures a duration after approval. Both rollout versions also assign a bridge correlation ID and can propagate it in the outgoing request's `codex_bridge_mcp_call_id` metadata. | MCP compatibility events bracket item lifetime. The correlation record proves neither execution timestamp. The current extractor returns an approved duration without an interval. A managed MCP handler could supply its own body interval if the ID reaches the handler, matches one rollout call and has a bounded mapping to the invocation clock. This would cover that body on that server. Its transport and other executions would remain unknown. No active route or such clock mapping is confirmed. |
+
+Treat refused and cancelled approvals as having no execution evidence.
+Deduplicate app-server and rollout observations of the same execution,
+preserving separate inference attempts and concurrent and nested calls.
+Neither release's best-effort events prove complete accounting or an empty
+set of calls. [0.136.0 rollout source](https://github.com/openai/codex/tree/rust-v0.136.0/codex-rs/rollout-trace) · [0.162.1 rollout source](https://github.com/openai/codex/tree/rust-v0.162.1/codex-rs/rollout-trace) · [0.136.0 approved MCP path](https://github.com/openai/codex/blob/rust-v0.136.0/codex-rs/core/src/mcp_tool_call.rs#L304) · [0.162.1 approved MCP path](https://github.com/openai/codex/blob/rust-v0.162.1/codex-rs/core/src/mcp_tool_call.rs#L443)
+
+Verify that the actual app-server and observer use the same execution-side
+real-time clock. Bound clock resolution, clock-rate error between samples
+and any translation to Unix milliseconds for the whole invocation. A common
+UTC epoch, host or filesystem timestamps and a single offset reading cannot
+establish this. Reject an observed clock step, loss of clock monitoring or an
+unbounded conversion. A Linux candidate uses execution-side real-time
+observations checked against a monotonic clock and clock-step detection,
+with a bound from that placement's clock policy. Guest fleet or backend
+clocks must be verified where the observations are made.
+
+Rollout tracing requires application access to invocation-private writable
+storage. For sbx, the current extractor needs a writable same-path host
+bind and guest access to the invocation marker. Verify that the raw bundle
+stays private on the execution worker and out of transcripts and telemetry,
+and that the runner removes it on success, failure and interruption.
+Collection adds diagnostic I/O and local parse cost. Missing private
+storage or missing events leave the affected measurements unknown. Claude
+instrumentation is deferred under the Codex deployment spec.
+
+## Timing contract draft, version 1
+
+Use the same version and example below for the Osmia revision and Apiary
+dashboard work. Version 1 proposes `schema_version: 1` and adds
+`session_evidence` to the existing `session`, `session_coverage`,
+`model_coverage` and `tool_coverage` fields. Implementation, export and both
+consumer acknowledgments are pending.
+
+| Consumer | Specification status | Acknowledgment needed |
+| --- | --- | --- |
+| Osmia | The active spec requires observed boundaries. Its pending revision proposes a different cap and error basis. | Reconcile the per-run cap and error basis in the revision. Confirm the version and field mapping for local callbacks, optional fleet results and OTLP export. |
+| Apiary | The approved spec permits qualified estimates. | Confirm the same version, exact admissibility rule, unknown residual rule, and aggregate disclosure of coverage, counts and possible inflation. |
+
+For a bounded estimate, sample before and after direct spawn to obtain
+`[s0,s1]`. Preserve the bracket only when the spawn return bounds the exec
+and independent evidence confirms execution of the intended CLI. If the
+spawn can return before the intended executable starts, use a later
+observation that proves it has started as the upper bound and apply the same
+error limits. Observe the same process outside the stream reader and before
+reaping or PID reuse. On Linux a single observer could query its direct
+child with `waitid(WEXITED | WNOHANG | WNOWAIT)`. Use its no-status
+return as a liveness observation only if the placement establishes that
+it bounds exit or supplies a bound on the delay until exit is observable.
+Take the exit lower bound immediately before the last check that still
+finds the child alive, and take the exit upper bound immediately after the
+first confirmation of termination. A wait alone supplies no exit lower
+bound. Missing or delayed observations can invalidate a bracket even on a
+clean exit. A polling target supplies no bound on scheduling delay.
+
+Widen both brackets to include worst-case sample resolution, outward
+rounding to UTC milliseconds, clock alignment and drift. Call the widened
+exit bracket `[e0,e1]`. Accept strictly ordered non-overlapping brackets
+with `s1 < e0`. Publish the outer interval `[s0,e1)`. Its maximum
+duration inflation is `(s1-s0) + (e1-e0)`. Its maximum duration omission
+is zero under the validated bounds. Possible inclusions are time before
+exec and between exit and observation, in addition to outward clock
+uncertainty. The minimum actual lifetime is `e0-s1`, the outer interval
+duration minus maximum inflation.
+
+Cap total inflation at **100 ms and 1% of the minimum actual lifetime**,
+with both limits required per invocation. The absolute cap limits each run's
+possible excess to a tenth of a second. The relative cap limits accumulated
+inflation to 1% of the combined actual lifetime of accepted estimates and
+rejects short runs with proportionally large uncertainty. These are proposed
+dashboard precision limits. Deployment calibration is pending.
+For integer milliseconds, require `inflation_ms <= 100` and
+`100 * inflation_ms <= minimum_lifetime_ms`.
+Reject missing, overlapping, ambiguous or overly wide brackets and any
+clock with insufficient precision or unbounded error. General runner
+elapsed time includes activity outside the session and supplies neither
+boundary.
+
+| Session quality | Consumer rule |
+| --- | --- |
+| `direct` | Both boundaries come from named observed sources on the same execution clock. Keep the source resolution. Only this quality can have `complete` session coverage. |
+| `bounded_estimate` | Both boundaries come from the validated outer brackets. Preserve the source, both boundary errors, precision and upper and lower duration errors. Use with `partial` session coverage and disclose the estimate count and possible inflation in the aggregate. |
+| `unknown` | Preserve any independently verified boundary or call. Exclude the session from the denominator. Treat missing or unrecognized quality as unknown, including historical and older fleet reports. |
+
+Use fixed source and reason values. Proposed source values are
+`exec_event`, `process_exit_event`, `spawn_bracket`, `child_exit_bracket`
+and `unavailable`. Use `observed`, `estimated` or `unknown` as boundary
+provenance. Use bounded reason codes such as `missing_boundary`,
+`source_unavailable`, `clock_unverified`, `uncertainty_exceeded`,
+`coverage_unproven`, `no_evidence`, `unknown_version` and
+`unsupported_version`. Reports carry only timing, correlation, outcome and
+coverage metadata. Exclude prompts, model responses, tool inputs and results,
+raw diagnostics and free-form provider errors.
+
+Osmia should carry the same quality, source, bounds, coverage and opaque
+invocation and call IDs through local runs, fleet responses and export.
+Apiary should deduplicate repeated exports by invocation and call identity.
+Count only established call intervals within the session when attributing
+wall time. Assign each overlapping portion once downstream. An
+unanchored duration has no position within the session and cannot be
+added to the timeshare. Retain independent observations from failed and
+interrupted runs. Show missing sessions and excluded observations in
+coverage and sample counts. Complete model or tool coverage requires
+proof of a lossless accounting of all calls and established intervals.
+Measured zero also requires affirmative proof of an empty set. The
+unattributed session time stays unknown when either call signal is
+incomplete. Unassigned time in the uncertain edges of estimated sessions
+stays unknown even with complete call coverage. Only covered residual time
+can count as other activity.
+
+A direct session report would use `quality: direct` with `observed`
+provenance, `exec_event` and `process_exit_event` sources and
+`session_coverage.level: complete`. The model and tool coverage fields
+still reflect their own evidence.
+
+The synthetic exchange below shows a 12,000 ms outer interval with at most
+28 ms inflation and a minimum actual lifetime of 11,972 ms. It includes an
+anchored model request, an unanchored MCP duration and a failed invocation
+with no usable session interval. The example contributes 12,000 ms of
+estimated session time, 1,500 ms of model time and 10,500 ms of unknown time.
+Neither tool time nor other activity has a measurement in this example.
+
+```json
+[
+  {
+    "schema_version": 1,
+    "id": "4db6268897d244f38d93dfaff8b44244",
+    "backend": "codex",
+    "placement": "sbx",
+    "version": "0.162.1",
+    "outcome": "succeeded",
+    "session": {
+      "started_at": "2026-01-01T00:00:00.000Z",
+      "ended_at": "2026-01-01T00:00:12.000Z"
+    },
+    "session_evidence": {
+      "quality": "bounded_estimate",
+      "resolution_ms": 1,
+      "start": {"source": "spawn_bracket", "provenance": "estimated", "max_early_ms": 12},
+      "end": {"source": "child_exit_bracket", "provenance": "estimated", "max_late_ms": 16},
+      "max_duration_inflation_ms": 28,
+      "max_duration_omission_ms": 0
+    },
+    "session_coverage": {"level": "partial"},
+    "model_coverage": {"level": "partial", "reasons": ["coverage_unproven"]},
+    "tool_coverage": {"level": "partial", "reasons": ["coverage_unproven", "missing_boundary"]},
+    "calls": [
+      {
+        "id": "5eb048ae8db24ffa8e31678b16c64c1d",
+        "kind": "model_request",
+        "interval": {
+          "started_at": "2026-01-01T00:00:01.000Z",
+          "ended_at": "2026-01-01T00:00:02.500Z"
+        },
+        "outcome": "succeeded"
+      },
+      {
+        "id": "08017ffe76a54f28a571e82e1b53c827",
+        "kind": "mcp_tool",
+        "interval": {},
+        "reported_duration_ms": 25,
+        "outcome": "succeeded"
+      }
+    ]
+  },
+  {
+    "schema_version": 1,
+    "id": "17bc6b8dcceb41be85c29a392eca95e7",
+    "backend": "codex",
+    "placement": "sbx",
+    "outcome": "failed",
+    "session": {},
+    "session_evidence": {"quality": "unknown"},
+    "session_coverage": {"level": "unknown", "reasons": ["clock_unverified"]},
+    "model_coverage": {"level": "unknown", "reasons": ["no_evidence"]},
+    "tool_coverage": {"level": "unknown", "reasons": ["no_evidence"]}
+  }
+]
+```
+
+## Rollout verification
+
+1. Confirm the service and every active fleet class in the deployment
+   inventory. Record both consumers' acknowledgment of the same contract
+   version and example. If a required path cannot provide trustworthy
+   private timing with its existing confinement, identify a supported
+   placement or raise the missing guarantee and its impact on the session
+   denominator or call slices for an owner scope decision.
+2. Verify the agentcore implementation on the confirmed paths with Dagger
+   tests and applicable confinement checks. Record the passing full pushed
+   Dagger gate for the exact delivery commit. The dependency order is
+   agentcore, Osmia local and fleet transport and OTLP export, then Apiary
+   ingestion and dashboards.
+3. After integration, observe a real Codex run contributing to a merged
+   unit through the confirmed service and each active fleet class. Follow
+   its usable session, model request and execution-anchored tool timing
+   from agentcore through Osmia export and ClickHouse to **Agent roles v2**
+   and **Factory work v2**. Check the quality, coverage, estimate count and
+   possible inflation shown in the aggregates. Record the observed build
+   and placement, timing source and bounds, outcome, and sanitized evidence
+   of the timing at each stage. Keep raw diagnostics, secrets and individual
+   workstream, unit and worker identifiers out of the published evidence.
+
+The example and Dagger fixtures are candidate evidence. The deployment and
+Grafana demonstration are pending.
+
+## Historical probe evidence
+
+The sections below describe the earlier clock and Claude investigations.
+The Codex deployment decision relies on the support matrix above. Required
+tests and regressions run in Dagger.
 
 ## Execution clock by placement
 
