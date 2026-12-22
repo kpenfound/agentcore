@@ -83,8 +83,8 @@ type Request struct {
 	// For codex the runner derives the cost at each token update when
 	// Runner.TokenPrices prices the model. An unknown cost never caps a turn.
 	CostCapUSD float64
-	// OnTiming receives the timing observed for an invocation before Run returns.
-	// Calls that never launch the CLI do not contribute a session.
+	// OnTiming receives Codex timing observations before Run returns.
+	// If only a wrapper dispatch is known, session coverage is unknown.
 	OnTiming func(InvocationTiming) `json:"-"`
 	// CallerMCP is the one MCP server a restricted turn may use, which the
 	// caller serves over streamable HTTP. Only RunRestricted accepts it, on
@@ -286,9 +286,8 @@ type Runner struct {
 	// work with: the host environment its sbx commands run in is stripped of
 	// agent credentials (hostEnv), and its sandbox is given the call's empty
 	// directory alone (r.boundary).
-	completing          bool
-	timing              *invocationTiming
-	privateClaudeTiming func(context.Context, *sandbox) (*claudeTiming, []envVar)
+	completing bool
+	timing     *invocationTiming
 	// Stream, when set, receives every stream-json line (debug output).
 	Stream io.Writer
 	Logger *slog.Logger
@@ -429,9 +428,10 @@ func (r *Runner) runTurn(ctx context.Context, req Request, kind turnKind) (resul
 	}
 	if r.timing != nil {
 		sbx, _ := box.(*sandbox)
-		extra = append(extra, r.timing.prepare(ctx, paths, sbx, bin, environmentWith(env, extra), r.privateClaudeTiming)...)
-		if sbx != nil {
-			sbx.timing = r.timing
+		extra = append(extra, r.timing.prepare(ctx, paths, sbx, bin, environmentWith(env, extra))...)
+		if sbx != nil && r.timing.storage != nil {
+			sbx.rollout = r.timing.storage
+			sbx.rolloutID = r.timing.report.ID
 		}
 	}
 	for _, v := range extra {
@@ -560,9 +560,6 @@ func (r *Runner) runTurn(ctx context.Context, req Request, kind turnKind) (resul
 	// A confined turn is started by what confines it, and by nothing else:
 	// a confiner that cannot enforce the turn leaves it unstarted.
 	start := cmd.Start
-	if r.timing != nil && box == nil && turn.Confinement == nil {
-		start = func() error { return r.timing.startDirect(cmd) }
-	}
 	if box == nil && turn.Confinement != nil {
 		confinement, err := turn.Confinement.withExecutable(bin)
 		if err == nil && r.held != nil {
@@ -576,11 +573,6 @@ func (r *Runner) runTurn(ctx context.Context, req Request, kind turnKind) (resul
 			confiner = platformConfiner()
 		}
 		start = func() error { return confiner.Start(cmd, confinement) }
-		if timed, ok := confiner.(interface {
-			startTimed(*exec.Cmd, Confinement, *invocationTiming) error
-		}); ok && r.timing != nil {
-			start = func() error { return timed.startTimed(cmd, confinement, r.timing) }
-		}
 	}
 
 	if cs := kind.completion; cs != nil {
@@ -621,9 +613,6 @@ func (r *Runner) runTurn(ctx context.Context, req Request, kind turnKind) (resul
 	}
 	waitErr := cmd.Wait()
 	res.Duration = time.Since(started)
-	if r.timing != nil {
-		stderr = *bytes.NewBuffer(r.timing.readClock(stderr.Bytes()))
-	}
 	if cs := kind.completion; cs != nil {
 		cs.turn = time.Since(cs.turnBegan)
 		cs.final = final

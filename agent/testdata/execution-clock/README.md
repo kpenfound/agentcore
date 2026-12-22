@@ -22,26 +22,20 @@ or runtime coverage.
 
 ## Codex session source by placement
 
-The current runner has no usable session denominator. The source assessment
-of `19d5b0c` records a sample taken before successful process start or guest
-spawn, with no upper launch bound and no observed exit. Successful spawn
-confirms the child and leaves the start time uncertain.
+The runner leaves both session boundaries unknown on all placements.
+The source assessment of `19d5b0c` recorded samples before process start
+or guest spawn. Successful spawn confirmed a child without dating exec.
 The Linux probes below establish policy-dependent feasibility.
 
-On Linux, favor a direct execution-clock source if the deployed policy already
-provides reliable successful exec and process exit timestamps. Otherwise,
-evaluate the existing guest supervisor path in sbx or a process observer on
-the execution host. Check availability of `/bin/sh`, `/usr/bin/python3`
-and the required process observations under the existing guest grants
-before choosing the supervisor. Establish the direct child and successful
-exec of the resolved CLI. Use a spawn operation with a verified exec error
-channel and an invocation-scoped app-server handshake to disambiguate a
-wrapper or intermediate executable where needed. Date launch inside the same
-guest or host as the CLI. The sbx client, version and shell probes, wrappers
-and exit status on the host do not date the guest CLI. A helper must preserve
-existing grants, process interruption and the ordinary launch if timing
-cannot be enabled before dispatch. Keep valid call evidence when launch or
-exit timing is unavailable.
+Evaluate a direct execution-clock source if the deployed policy provides
+reliable successful exec and process exit timestamps. An alternative
+would need invocation-specific launch and exit evidence on that same
+clock, with an enforced error bound. A wait receipt gives only an upper
+exit bound. Count concurrent output handling while the CLI is running and
+exclude post-exit draining. The sbx client, version and shell probes,
+wrappers and host-side exit status cannot date the guest CLI. Any proposed
+collector must preserve grants, interruption and the ordinary launch
+when collection is unavailable. Preserve independently observed calls.
 
 On a confirmed Landlock worker, validate the observer and storage under the
 worker's actual profile. The placement decision for Seatbelt is to use the
@@ -283,9 +277,9 @@ tests and regressions run in Dagger.
 | --- | --- | --- |
 | Linux host | On Linux 7.0.14, an unprivileged process with `perf_event_paranoid=2` and no seccomp filter armed task events before exec. It read distinct exec, leader exit and final thread exit timestamps after the child had already exited. The same check passed in the Debian 6.12.122 VM at level 2. | Confirm the worker's policy, kernel and syscall access. The Debian VM default of 3 denied the syscall. A Dagger container at level 2 with a seccomp filter returned `EPERM`. That run establishes the denial without isolating its source. |
 | Linux with Landlock | The same two kernels passed with a real Landlock domain that permits the fixture binary and denies an unrelated file read. The observer opened and mapped the events after applying the domain. The VM ran both probes as UID 65534 with zero effective capabilities. | Repeat with the worker's LSM and seccomp settings and its existing grants. The fixture uses a static binary and does not exercise the runner's actual launch path. |
-| macOS host | XNU `xnu-11215.81.4` stores `ri_proc_exit_abstime` during process teardown before exposing the child as a zombie. `proc_pid_rusage` looks up the live process or zombie and applies a same-user security check. | Run the Darwin probe on a target Mac. Confirm access before reap and bound launch and UTC conversion uncertainty below 1 ms. |
-| macOS with Seatbelt | XNU exposes the same candidate field. The runner applies a filesystem profile through `sandbox-exec`. Successful wrapper launch does not establish that the CLI launched. | Check the probe inside the real runner profile. Confirm that the direct CLI child is observable before reap and that process usage and calendar notifications work from inside the profile. The contributing guide's smoke runs are separate checks. |
-| Linux sbx guest | The Dagger VM exercises the Linux clock source in a guest. In existing fake-sbx tests the runner excludes failed exec and delayed observers, uses the ordinary launch when the timing shell is unavailable, and retains confirmed launch evidence. | Run the probe inside the deployed sandbox as the agent user. Its kernel policy, seccomp, executable availability and guest clock still need evidence. The fake engine uses the test host's clock and has no guest security policy. |
+| macOS host | XNU `xnu-11215.81.4` stores `ri_proc_exit_abstime` during process teardown before exposing the child as a zombie. `proc_pid_rusage` looks up the live process or zombie and applies a same-user security check. | Pre-reap access, launch uncertainty and conversion to UTC remain unverified. |
+| macOS with Seatbelt | The runner passes the original CLI command to `sandbox-exec` with its generated profile. Successful wrapper launch does not establish that the CLI launched. | Access to the candidate XNU clock sources inside the profile remains unverified. Both session boundaries stay unknown. |
+| Linux sbx guest | The Dagger VM exercises the Linux clock source in a guest. Fake-sbx tests cover the ordinary launch when the rollout shell is unavailable and preserve call evidence after sandbox removal. The runner reports unknown session boundaries. | Production kernel policy, seccomp, executable availability and guest clock still need deployment evidence. The fake engine uses the test host's clock and has no guest security policy. |
 
 ### Linux source and checks
 
@@ -348,43 +342,20 @@ template without the helper leaves the corresponding boundaries unknown.
 Host filesystem timestamps and the sbx client's dispatch and removal clock
 provide no guest exit evidence.
 
-### Darwin source and checks
+### Darwin clock research
 
-The probe waits for the child with `WNOWAIT` and reads the stored Mach tick
-value twice, once after a deliberate delay. Reaping the child would remove
-the source and permit PID reuse. The fixture compares the stored timestamp
-with a marker written after a thread finishes and with readiness observed
-by the parent. It brackets a successful `posix_spawn` and tests launch
-failure independently. For clock conversion it checks bracketing real-time,
-Mach absolute and Mach continuous samples and registers a calendar-change
-notification before launch. It rejects observed changes, synthetic clock
-steps and sleep offsets in its conversion check, and a combined launch
-and conversion uncertainty of 1 ms or more. The launch bracket is an
-uncertainty bound. The process creation timestamp can predate the CLI exec.
-A target Mac must establish notification delivery, conversion and syscall
-access under the actual profile. [XNU exit accounting](https://github.com/apple-oss-distributions/xnu/blob/xnu-11215.81.4/bsd/kern/kern_exit.c#L2045-L2058) · [XNU process information permissions](https://github.com/apple-oss-distributions/xnu/blob/xnu-11215.81.4/bsd/kern/proc_info.c#L3763-L3789) · [XNU calendar notification](https://github.com/apple-oss-distributions/xnu/blob/xnu-11215.81.4/osfmk/kern/host_notify.c) · [Mach absolute time](https://developer.apple.com/documentation/kernel/1462446-mach_absolute_time)
+The probe at historical revision `19d5b0c` evaluated the stored Mach exit
+timestamp before reap, a launch bracket around successful `posix_spawn`,
+and a UTC conversion using bracketed clock samples and calendar-change
+notifications. A process creation timestamp can predate CLI exec. Pre-reap
+access, UTC conversion and use under Seatbelt remain unverified. Dagger
+can verify profile generation and launch wiring. It cannot exercise
+macOS kernel enforcement. [XNU exit accounting](https://github.com/apple-oss-distributions/xnu/blob/xnu-11215.81.4/bsd/kern/kern_exit.c#L2045-L2058) · [XNU process information permissions](https://github.com/apple-oss-distributions/xnu/blob/xnu-11215.81.4/bsd/kern/proc_info.c#L3763-L3789) · [XNU calendar notification](https://github.com/apple-oss-distributions/xnu/blob/xnu-11215.81.4/osfmk/kern/host_notify.c) · [Mach absolute time](https://developer.apple.com/documentation/kernel/1462446-mach_absolute_time)
 
-On a Mac with Xcode command line tools, run the probe directly. To verify
-the confined placement, run the compiled probe as the supervisor inside
-the actual generated profile with existing grants. The fixture execs
-itself as the stand-in CLI.
-
-```sh
-probe_dir=$(mktemp -d)
-cc -std=c11 -O2 -Wall -Wextra -Werror \
-  agent/testdata/execution-clock/darwin.c -o "$probe_dir/clock-probe"
-"$probe_dir/clock-probe"
-rm -rf "$probe_dir"
-```
-
-A successful run prints an exit timestamp and a launch window. Exit 77
-means an evidence source is unavailable or the clock mapping is uncertain.
-No Darwin probe was built or run on the Linux verification worker.
-
-## Claude Code collection by placement
+## Historical Claude Code research
 
 The upstream 2.1.349 changelog identifies the fix for missing per-try
-`api_request` events. The fixture simulates 2.1.353, which includes the fix.
+`api_request` events. The historical fixture simulated 2.1.353, which includes the fix.
 The 2.1.321 template floor does not establish stopped and retried attempt
 coverage. `claude_code.llm_request` includes retries. The tool body is
 `claude_code.tool.execution`, separate from permission wait. A completed
@@ -422,17 +393,16 @@ invocation on the execution machine and concurrency evidence that
 another invocation cannot submit to it. The receiver would parse only
 timing metadata and close at the end of the invocation, including
 interruption. Export and parsing add batching time, local I/O and memory
-costs that need observation on the supported worker. The offline
-collector fixture checks authentication, extraction, redaction and
-cleanup for a scripted exporter. The policy fixture checks that opting
-in leaves caller settings in place when no private route is established.
-Neither fixture verifies an installed Claude build or the worker's
-authority through flush. [Claude exporter precedence and content settings](https://code.claude.com/docs/en/monitoring-usage#how-managed-settings-lock-the-otlp-destination)
+costs that need observation on the supported worker. The historical
+fixture checked authentication, extraction, redaction and cleanup with a
+scripted exporter. Claude timing is deferred. The current policy
+regression exercises ordinary Claude execution with existing caller
+settings and opt-in requested. [Claude exporter precedence and content settings](https://code.claude.com/docs/en/monitoring-usage#how-managed-settings-lock-the-otlp-destination)
 
 ```sh
 dagger call test-runtime \
   with-directory --path /src --source . --exclude .git \
   with-workdir --path /src \
-  with-exec --args=go,test,-count=1,-run,'^TestTiming(Claude|ExitWithDelayedObservation|DistinguishesWrapperFailure|SandboxRunsTheOrdinaryTask|SandboxClock)',-v,./agent \
+  with-exec --args=go,test,-count=1,-run,'^TestTiming',-v,./agent \
   combined-output
 ```

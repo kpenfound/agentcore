@@ -6,7 +6,6 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 )
@@ -49,7 +48,6 @@ const (
 	TimingUnsupportedVersion TimingReason = "unsupported_version"
 	TimingUnknownVersion     TimingReason = "unknown_version"
 	TimingIncompleteSource   TimingReason = "incomplete_source"
-	TimingRetryInclusive     TimingReason = "retry_inclusive"
 	TimingCleanupFailed      TimingReason = "cleanup_failed"
 )
 
@@ -64,8 +62,6 @@ const (
 	TimingModel      TimingKind = "model_request"
 	TimingNativeTool TimingKind = "native_tool"
 	TimingMCPTool    TimingKind = "mcp_tool"
-	// TimingUnclassifiedTool is execution with missing tool type metadata.
-	TimingUnclassifiedTool TimingKind = "unclassified_tool"
 )
 
 type TimingOutcome string
@@ -88,8 +84,7 @@ type CallTiming struct {
 	Outcome            TimingOutcome  `json:"outcome,omitempty"`
 }
 
-// InvocationTiming belongs to one CLI launch. LogicalRequests carries Claude
-// spans that can include retries and gaps. Use Calls for individual attempts.
+// InvocationTiming reports evidence from one dispatched Codex invocation.
 type InvocationTiming struct {
 	ID              string          `json:"id"`
 	Backend         string          `json:"backend"`
@@ -101,20 +96,17 @@ type InvocationTiming struct {
 	ModelCoverage   TimingCoverage  `json:"model_coverage"`
 	ToolCoverage    TimingCoverage  `json:"tool_coverage"`
 	Calls           []CallTiming    `json:"calls,omitempty"`
-	LogicalRequests []CallTiming    `json:"logical_requests,omitempty"`
 }
 
 type invocationTiming struct {
 	report     InvocationTiming
 	dispatched bool
-	execFailed bool
 	storage    *timingStorage
-	claude     *claudeTiming
 	codex      *codexTiming
 }
 
 func newInvocationTiming(backend string, profile Profile, turn *Turn) *invocationTiming {
-	if backend != AgentClaude && backend != AgentCodex || profile.Sandbox == SandboxContainer {
+	if backend != AgentCodex || profile.Sandbox == SandboxContainer {
 		return nil
 	}
 	report := InvocationTiming{ID: randomHex(16), Backend: backend, Placement: TimingHost}
@@ -128,7 +120,6 @@ func newInvocationTiming(backend string, profile Profile, turn *Turn) *invocatio
 }
 
 var (
-	claudeVersion     = regexp.MustCompile(`^v?([0-9]{1,5}\.[0-9]{1,5}\.[0-9]{1,5})(?: \(Claude Code\))?$`)
 	codexVersion      = regexp.MustCompile(`^(?:codex(?:-cli)?[ /])?v?([0-9]{1,5}\.[0-9]{1,5}\.[0-9]{1,5})$`)
 	codexAgentVersion = regexp.MustCompile(`^codex(?:[-_][a-z_-]+)?/([0-9]{1,5}\.[0-9]{1,5}\.[0-9]{1,5})(?: |$)`)
 )
@@ -140,42 +131,12 @@ func timingVersion(pattern *regexp.Regexp, value string) string {
 	return ""
 }
 
-func timingVersionAtLeast(version string, major, minor, patch int) bool {
-	parts := strings.Split(version, ".")
-	if len(parts) != 3 {
-		return false
-	}
-	for i, want := range []int{major, minor, patch} {
-		got, err := strconv.Atoi(parts[i])
-		if err != nil {
-			return false
-		}
-		if got != want {
-			return got > want
-		}
-	}
-	return true
-}
-
-func (t *invocationTiming) prepare(ctx context.Context, paths sessionPaths, sbx *sandbox, bin string, env []string,
-	privateClaudeTiming func(context.Context, *sandbox) (*claudeTiming, []envVar)) []envVar {
+func (t *invocationTiming) prepare(ctx context.Context, paths sessionPaths, sbx *sandbox, bin string, env []string) []envVar {
 	probeCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
-	output, _ := paths.probe(probeCtx, bin, []string{"--version"}, nil, nil)
-	pattern := codexVersion
-	if t.report.Backend == AgentClaude {
-		pattern = claudeVersion
-	}
-	t.report.Version = timingVersion(pattern, string(output))
-	if t.report.Backend == AgentClaude {
-		// Claude can refresh managed exporter and content settings at runtime.
-		// No production placement can establish both guarantees.
-		if privateClaudeTiming == nil || !timingVersionAtLeast(t.report.Version, 2, 1, 321) {
-			return nil
-		}
-		var vars []envVar
-		t.claude, vars = privateClaudeTiming(probeCtx, sbx)
-		return vars
+	output, err := paths.probe(probeCtx, bin, []string{"--version"}, nil, nil)
+	if err == nil {
+		t.report.Version = timingVersion(codexVersion, string(output))
 	}
 	t.codex = &codexTiming{}
 	if codexTimingVersion(t.report.Version) && !hasTimingEnv(env, "CODEX_ROLLOUT_TRACE_ROOT") {
@@ -194,15 +155,12 @@ func hasTimingEnv(env []string, name string) bool {
 func (t *invocationTiming) finish(callback func(InvocationTiming), result *Result, runErr error) {
 	var cleanupErr error
 	if t.storage != nil {
-		if t.dispatched && !t.execFailed && t.codex != nil {
+		if t.dispatched {
 			t.codex.readRollout(t.storage, t.report.Version)
 		}
 		cleanupErr = t.storage.close()
 	}
-	if t.claude != nil {
-		t.claude.close()
-	}
-	if !t.dispatched || t.execFailed {
+	if !t.dispatched {
 		return
 	}
 	if t.report.Outcome == "" {
@@ -218,19 +176,8 @@ func (t *invocationTiming) finish(callback func(InvocationTiming), result *Resul
 		}
 	}
 
-	t.report.SessionCoverage = TimingCoverage{Level: TimingComplete}
-	if !t.report.Session.established() {
-		t.report.SessionCoverage = TimingCoverage{Level: TimingUnknown, Reasons: []TimingReason{TimingMissingBoundary}}
-	}
-	var model, tool []TimingReason
-	switch {
-	case t.claude != nil:
-		model, tool = t.claude.collect(t)
-	case t.codex != nil:
-		model, tool = t.codex.collect(t)
-	default:
-		model, tool = []TimingReason{TimingUnavailable}, []TimingReason{TimingUnavailable}
-	}
+	t.report.SessionCoverage = TimingCoverage{Level: TimingUnknown, Reasons: []TimingReason{TimingMissingBoundary}}
+	model, tool := t.codex.collect(t)
 	if cleanupErr != nil {
 		model = append(model, TimingCleanupFailed)
 		tool = append(tool, TimingCleanupFailed)
@@ -244,8 +191,7 @@ func (t *invocationTiming) coverage(kind TimingKind, reasons []TimingReason) Tim
 	coverage := TimingCoverage{Level: TimingUnknown}
 	if t.report.Version == "" {
 		reasons = append(reasons, TimingUnknownVersion)
-	} else if t.report.Backend == AgentClaude && !timingVersionAtLeast(t.report.Version, 2, 1, 321) ||
-		t.report.Backend == AgentCodex && !codexTimingVersion(t.report.Version) {
+	} else if !codexTimingVersion(t.report.Version) {
 		reasons = append(reasons, TimingUnsupportedVersion)
 	}
 	for _, call := range t.report.Calls {
@@ -256,10 +202,6 @@ func (t *invocationTiming) coverage(kind TimingKind, reasons []TimingReason) Tim
 				break
 			}
 		}
-	}
-	if kind == TimingModel && len(t.report.LogicalRequests) != 0 {
-		coverage.Level = TimingPartial
-		reasons = append(reasons, TimingRetryInclusive)
 	}
 	if coverage.Level == TimingPartial {
 		reasons = append(reasons, TimingUnprovenCoverage)
@@ -274,28 +216,9 @@ func (t *invocationTiming) coverage(kind TimingKind, reasons []TimingReason) Tim
 	return coverage
 }
 
-func (t *invocationTiming) addCall(call CallTiming, logical bool) {
-	start, end := t.report.Session.StartedAt.Truncate(time.Millisecond), t.report.Session.EndedAt
-	i := &call.Interval
-	if !start.IsZero() && !i.EndedAt.IsZero() && i.EndedAt.Before(start) ||
-		!end.IsZero() && !i.StartedAt.IsZero() && i.StartedAt.After(end) {
-		return
-	}
-	if !start.IsZero() && i.StartedAt.Before(start) {
-		i.StartedAt = time.Time{}
-	}
-	if !end.IsZero() && i.EndedAt.After(end) {
-		i.EndedAt = time.Time{}
-	}
-	if !i.StartedAt.IsZero() && !i.EndedAt.IsZero() && i.EndedAt.Before(i.StartedAt) {
-		*i = TimingInterval{}
-	}
+func (t *invocationTiming) addCall(call CallTiming) {
 	call.ID = randomHex(16)
-	if logical {
-		t.report.LogicalRequests = append(t.report.LogicalRequests, call)
-	} else {
-		t.report.Calls = append(t.report.Calls, call)
-	}
+	t.report.Calls = append(t.report.Calls, call)
 }
 
 func milliseconds(value int64) time.Time {

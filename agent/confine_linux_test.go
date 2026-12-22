@@ -63,11 +63,9 @@ func needLandlock(t *testing.T) {
 
 // probeScript is a fake agent that tries what a confined turn must not be
 // able to do, and a few things it must, and writes what happened into out.
-func probeScript(t *testing.T, l confinedLayout, out string) string {
+func probeScript(t *testing.T, l confinedLayout, out, backend string) string {
 	t.Helper()
-	body := `if [ "$1" = --version ]; then echo '2.1.353 (Claude Code)'; exit; fi
-cat >/dev/null
-probe() {
+	body := `probe() {
   name="$1"; shift
   if "$@" >/dev/null 2>&1; then echo "$name allowed"; else echo "$name denied"; fi >> {out}/probes.txt
 }
@@ -97,12 +95,14 @@ probe system-git-exec-path /usr/lib/git-core/git --version
 probe system-tool-by-path /usr/bin/env true
 mkdir {out}/mnt
 probe mount-in-writable mount -t tmpfs none {out}/mnt
-echo '{"type":"result","subtype":"success"}'
 `
 	for name, dir := range map[string]string{"{outside}": l.outside, "{work}": l.work, "{tools}": l.tools, "{out}": out} {
 		body = strings.ReplaceAll(body, name, dir)
 	}
-	return agenttest.Script(t, "claude", body)
+	if backend == AgentCodex {
+		return timingCodexCLI(t, "", body+successfulTimingTurn)
+	}
+	return agenttest.Script(t, "claude", "cat >/dev/null\n"+body+`echo '{"type":"result","subtype":"success"}'`)
 }
 
 func probes(t *testing.T, out string) map[string]string {
@@ -145,7 +145,7 @@ func TestLandlockHoldsATurnToItsGrants(t *testing.T) {
 			}
 			t.Setenv("PATH", l.tools+string(os.PathListSeparator)+os.Getenv("PATH"))
 
-			r := &Runner{ClaudeBin: probeScript(t, l, out)}
+			r := &Runner{ClaudeBin: probeScript(t, l, out, AgentClaude)}
 			req := Request{
 				Workspace:  vcs.Directory(l.work),
 				SessionDir: l.session,
@@ -281,7 +281,7 @@ func TestLandlockEnforcesWhatASessionReports(t *testing.T) {
 	}
 	t.Setenv("PATH", l.tools+string(os.PathListSeparator)+os.Getenv("PATH"))
 
-	s, err := NewHostNone(Runner{ClaudeBin: probeScript(t, l, out)}).Prepare(context.Background(), Grants{
+	s, err := NewHostNone(Runner{CodexBin: probeScript(t, l, out, AgentCodex)}).Prepare(context.Background(), Grants{
 		Env:   []string{"PATH"},
 		Tools: []string{ToolsAll},
 		Mounts: []Mount{
@@ -332,13 +332,13 @@ func TestLandlockEnforcesWhatASessionReports(t *testing.T) {
 
 	var timing InvocationTiming
 	res, err := s.Run(context.Background(), Request{
-		Workspace: vcs.Directory(l.work), SessionDir: l.session, Profile: Profile{Name: "reviewer"},
+		Workspace: vcs.Directory(l.work), SessionDir: l.session, Profile: codexRole("gpt-5"),
 		OnTiming: func(report InvocationTiming) { timing = report },
 	})
 	if err != nil || res.IsError {
 		t.Fatalf("run: %+v, %v", res, err)
 	}
-	assertTimingSession(t, timing, AgentClaude, TimingConfinedHost, "2.1.353", TimingSucceeded, true, false)
+	assertUnknownTimingSession(t, timing, TimingConfinedHost, "0.162.1", TimingSucceeded)
 	got := probes(t, out)
 	t.Logf("probes: %v", got)
 	for probe, allowed := range said {

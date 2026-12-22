@@ -100,9 +100,6 @@ dagger check
   or refused when it should have been allowed. With `-vcs`, `git` is
   allowed.
 
-  To inspect the timing report under the same profile, run
-  `go run ./agent/testdata/seatbelt-check -timing`.
-
 ### Go and markdown style
 
 Match the style of the surrounding code. For markdown, follow the rules in

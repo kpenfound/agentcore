@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"os/exec"
 	"runtime"
-	"time"
 	"unsafe"
 
 	"golang.org/x/sys/unix"
@@ -95,10 +94,6 @@ func (l landlockConfiner) Check(c Confinement) error {
 // runtime destroys it when the goroutine ends, and no other goroutine ever
 // runs under the restriction.
 func (l landlockConfiner) Start(cmd *exec.Cmd, c Confinement) error {
-	return l.startTimed(cmd, c, nil)
-}
-
-func (l landlockConfiner) startTimed(cmd *exec.Cmd, c Confinement, timing *invocationTiming) error {
 	if err := l.Check(c); err != nil {
 		return err
 	}
@@ -114,7 +109,6 @@ func (l landlockConfiner) startTimed(cmd *exec.Cmd, c Confinement, timing *invoc
 	defer func() { _ = unix.Close(ruleset) }()
 
 	started := make(chan error, 1)
-	var launch time.Time
 	go func() {
 		runtime.LockOSThread()
 		if err := unix.Prctl(unix.PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0); err != nil {
@@ -125,16 +119,9 @@ func (l landlockConfiner) startTimed(cmd *exec.Cmd, c Confinement, timing *invoc
 			started <- fmt.Errorf("confine: landlock_restrict_self: %w", errno)
 			return
 		}
-		if timing != nil {
-			launch = time.Now().UTC()
-		}
 		started <- cmd.Start()
 	}()
-	err = <-started
-	if err == nil && timing != nil {
-		timing.report.Session.StartedAt = launch
-	}
-	return err
+	return <-started
 }
 
 // landlockRuleset builds the ruleset the rules describe and returns its

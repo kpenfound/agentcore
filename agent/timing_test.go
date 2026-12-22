@@ -11,24 +11,30 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"testing"
 	"time"
 
 	"github.com/kpenfound/agentcore/agent/agenttest"
 )
 
-func TestTimingSeparatesConcurrentResumesAndRefusesUnlaunchedTurns(t *testing.T) {
-	bin := agenttest.Script(t, "claude", `
-if [ "$1" = --version ]; then echo '2.1.321 (Claude Code)'; exit; fi
+const successfulTimingTurn = `
+echo '{"method":"item/completed","params":{"item":{"type":"agentMessage","text":"task output"},"threadId":"same","turnId":"turn-1"}}'
+echo '{"method":"turn/completed","params":{"threadId":"same","turn":{"id":"turn-1","status":"completed"}}}'
 cat >/dev/null
-echo '{"type":"system","subtype":"init","session_id":"same","claude_code_version":"2.1.321"}'
-echo '{"type":"result","subtype":"success","session_id":"same"}'
-`)
-	r := Runner{ClaudeBin: bin, SessionsDir: realTempDir(t)}
+`
+
+func timingCodexCLI(t *testing.T, beforeHandshake, body string) string {
+	t.Helper()
+	return agenttest.Script(t, "codex", `
+if [ "$1" = --version ]; then echo 'codex-cli 0.162.1'; exit; fi
+`+beforeHandshake+codexAppServerHandshake("same", "turn-1")+body)
+}
+
+func TestTimingSeparatesConcurrentResumesAndRefusesUnlaunchedTurns(t *testing.T) {
+	bin := timingCodexCLI(t, "", successfulTimingTurn)
+	r := Runner{CodexBin: bin, SessionsDir: realTempDir(t)}
 	req := grantAll(Request{
-		Name: "same", ResumeID: "same", Profile: Profile{Name: "builder"}, Workspace: fakeWorkspace{dir: realTempDir(t)},
-		Env: map[string]string{"OTEL_EXPORTER_OTLP_ENDPOINT": "http://already-configured.invalid"},
+		Name: "same", ResumeID: "same", Profile: codexRole("gpt-5"), Workspace: fakeWorkspace{dir: realTempDir(t)},
 	})
 	reports := make(chan InvocationTiming, 2)
 	req.OnTiming = func(report InvocationTiming) { reports <- report }
@@ -46,9 +52,9 @@ echo '{"type":"result","subtype":"success","session_id":"same"}'
 	var ids []string
 	for report := range reports {
 		ids = append(ids, report.ID)
-		assertTimingSession(t, report, AgentClaude, TimingHost, "2.1.321", TimingSucceeded, true, false)
+		assertUnknownTimingSession(t, report, TimingHost, "0.162.1", TimingSucceeded)
 		if report.ModelCoverage.Level != TimingUnknown || report.ToolCoverage.Level != TimingUnknown {
-			t.Errorf("silent configured exporter yielded coverage: %+v", report)
+			t.Errorf("absent evidence yielded coverage: %+v", report)
 		}
 	}
 	if len(ids) != 2 || ids[0] == "" || ids[0] == ids[1] {
@@ -59,105 +65,89 @@ echo '{"type":"result","subtype":"success","session_id":"same"}'
 	if _, err := r.Run(t.Context(), req); !errors.Is(err, ErrNoGrants) {
 		t.Errorf("ungranted run: %v", err)
 	}
-	r.ClaudeBin = filepath.Join(t.TempDir(), "absent")
+	r.CodexBin = filepath.Join(t.TempDir(), "absent")
 	req = grantAll(req)
 	if _, err := r.Run(t.Context(), req); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("absent executable: %v", err)
+	}
+	r.CodexBin = agenttest.Script(t, "codex", "exit 0")
+	if err := os.WriteFile(r.CodexBin, []byte("#!/nonexistent-agentcore-interpreter\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Run(t.Context(), req); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("failed exec: %v", err)
 	}
 	if _, err := json.Marshal(req); err != nil {
 		t.Fatalf("request callback entered JSON: %v", err)
 	}
 }
 
-func assertTimingSession(t *testing.T, r InvocationTiming, backend string, place TimingPlacement, version string, outcome TimingOutcome, wantStart, wantEnd bool) {
+func assertUnknownTimingSession(t *testing.T, r InvocationTiming, place TimingPlacement, version string, outcome TimingOutcome) {
 	t.Helper()
-	if r.ID == "" || r.Backend != backend || r.Placement != place || r.Version != version || r.Outcome != outcome {
+	if r.ID == "" || r.Backend != AgentCodex || r.Placement != place || r.Version != version || r.Outcome != outcome {
 		t.Errorf("unexpected session timing: %+v", r)
 	}
-	if got := r.Session.StartedAt; !got.IsZero() != wantStart || wantStart && got.Location() != time.UTC {
-		t.Errorf("session start = %v, want observed UTC boundary: %t", got, wantStart)
-	}
-	if got := r.Session.EndedAt; !got.IsZero() != wantEnd || wantEnd && got.Location() != time.UTC {
-		t.Errorf("session end = %v, want observed UTC boundary: %t", got, wantEnd)
-	}
-	if wantStart && wantEnd {
-		if r.SessionCoverage.Level != TimingComplete || !r.Session.established() {
-			t.Errorf("complete session: %+v", r)
-		}
-	} else if r.SessionCoverage.Level != TimingUnknown || !slices.Contains(r.SessionCoverage.Reasons, TimingMissingBoundary) {
-		t.Errorf("session coverage with a missing boundary: %+v", r.SessionCoverage)
+	if !r.Session.StartedAt.IsZero() || !r.Session.EndedAt.IsZero() ||
+		r.SessionCoverage.Level != TimingUnknown || !slices.Contains(r.SessionCoverage.Reasons, TimingMissingBoundary) {
+		t.Errorf("expected unknown session boundaries and coverage: %+v", r)
 	}
 }
 
 func TestTimingReportsPreparedConfinedLaunch(t *testing.T) {
 	l := newConfinedLayout(t)
-	agent := agenttest.Script(t, "claude", `
-if [ "$1" = --version ]; then echo '2.1.321 (Claude Code)'; exit; fi
-cat >/dev/null
-echo '{"type":"result","subtype":"success"}'
-`)
-	r := Runner{ClaudeBin: agent, Confiner: &fakeConfiner{}, SystemPaths: []Mount{{Path: l.system, Access: ReadOnly}}}
-	session, err := NewHostNone(r).Prepare(t.Context(), l.grants())
+	bin := timingCodex(t, false, "0.136.0")
+	r := Runner{CodexBin: bin, Confiner: &fakeConfiner{}, SystemPaths: []Mount{{Path: l.system, Access: ReadOnly}}}
+	grants := l.grants()
+	grants.Tools = []string{ToolsAll}
+	session, err := NewHostNone(r).Prepare(t.Context(), grants)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer session.Release(context.Background())
 	req := l.turn()
+	req.Profile.Agent = AgentCodex
 	calls := 0
 	req.OnTiming = func(report InvocationTiming) {
 		calls++
-		assertTimingSession(t, report, AgentClaude, TimingConfinedHost, "2.1.321", TimingSucceeded, true, false)
+		assertUnknownTimingSession(t, report, TimingConfinedHost, "0.136.0", TimingSucceeded)
+		assertCodexTiming(t, report)
+		assertTimingStorageRemoved(t, l.session)
 	}
 	if res, err := session.Run(t.Context(), req); err != nil || res.IsError || calls != 1 {
 		t.Fatalf("run: %+v, %v, reports %d", res, err, calls)
 	}
 }
 
-func TestTimingReportsTimeoutAndCostCap(t *testing.T) {
-	for _, tc := range []struct {
-		body    string
-		timeout time.Duration
-		outcome TimingOutcome
-	}{
-		{"exec sleep 60", 200 * time.Millisecond, TimingTimedOut},
-		{`echo '{"type":"result","subtype":"error_max_budget_usd","is_error":true,"total_cost_usd":0.02}'`, time.Minute, TimingCostCapped},
-	} {
-		t.Run(string(tc.outcome), func(t *testing.T) {
-			bin := agenttest.Script(t, "claude", `
-if [ "$1" = --version ]; then echo '2.1.321 (Claude Code)'; exit; fi
-`+tc.body)
-			r := Runner{ClaudeBin: bin, SessionsDir: realTempDir(t)}
-			var report InvocationTiming
-			req := grantAll(Request{
-				Name: "stopped", Workspace: fakeWorkspace{dir: realTempDir(t)},
-				Profile: Profile{Name: "builder", Timeout: tc.timeout}, CostCapUSD: 0.01,
-				OnTiming: func(v InvocationTiming) { report = v },
-			})
-			res, err := r.Run(t.Context(), req)
-			if err != nil || res == nil || !res.IsError || res.TimedOut != (tc.outcome == TimingTimedOut) ||
-				res.CostCapped != (tc.outcome == TimingCostCapped) {
-				t.Fatalf("run: %+v, %v", res, err)
-			}
-			if tc.outcome == TimingCostCapped && (!res.CostKnown || res.CostUSD != 0.02) {
-				t.Errorf("cost at cap: %+v", res)
-			}
-			assertTimingSession(t, report, AgentClaude, TimingHost, "2.1.321", tc.outcome, true, false)
-		})
+func TestTimingReportsTimeout(t *testing.T) {
+	dir := realTempDir(t)
+	bin := timingCodexCLI(t, "exec sleep 60\n", "")
+	r := Runner{CodexBin: bin}
+	var report InvocationTiming
+	profile := codexRole("gpt-5")
+	profile.Timeout = 200 * time.Millisecond
+	req := grantAll(Request{
+		Name: "stopped", Workspace: fakeWorkspace{dir: realTempDir(t)}, SessionDir: dir,
+		Profile: profile, OnTiming: func(v InvocationTiming) { report = v },
+	})
+	res, err := r.Run(t.Context(), req)
+	if err != nil || res == nil || !res.IsError || !res.TimedOut {
+		t.Fatalf("run: %+v, %v", res, err)
 	}
+	assertUnknownTimingSession(t, report, TimingHost, "0.162.1", TimingTimedOut)
+	assertTimingStorageRemoved(t, dir)
 }
 
-func TestTimingSandboxClockPreservesStderrWithAReadOnlySessionMount(t *testing.T) {
-	bin := agenttest.Script(t, "claude", `
-if [ "$1" = --version ]; then echo '2.1.320 (Claude Code)'; exit; fi
+func TestTimingSandboxPreservesStderrWithAReadOnlySessionMount(t *testing.T) {
+	bin := timingCodexCLI(t, `
+[ -z "${CODEX_ROLLOUT_TRACE_ROOT-}" ] || exit 99
 printf 'agent stderr without a newline' >&2
-echo '{"type":"result","subtype":"success"}'
-`)
+`, successfulTimingTurn)
 	dir := realTempDir(t)
-	r := Runner{ClaudeBin: bin, SbxBin: fakeSbx(t)}
+	r := Runner{CodexBin: bin, SbxBin: fakeSbx(t)}
 	var report InvocationTiming
 	req := grantAll(Request{
-		Name: "clock", Workspace: fakeWorkspace{dir: realTempDir(t)}, SessionDir: dir,
-		Profile: Profile{Name: "builder", Sandbox: SandboxSbx}, Env: map[string]string{"TASK_SESSION_DIR": dir},
+		Name: "read-only", Workspace: fakeWorkspace{dir: realTempDir(t)}, SessionDir: dir,
+		Profile: Profile{Name: "builder", Agent: AgentCodex, Sandbox: SandboxSbx}, Env: map[string]string{"TASK_SESSION_DIR": dir},
 		OnTiming: func(v InvocationTiming) { report = v },
 	})
 	for i := range req.Grants.Mounts {
@@ -169,7 +159,7 @@ echo '{"type":"result","subtype":"success"}'
 	if err != nil || res == nil || res.IsError {
 		t.Fatalf("run: %+v, %v", res, err)
 	}
-	assertTimingSession(t, report, AgentClaude, TimingSbx, "2.1.320", TimingSucceeded, true, false)
+	assertUnknownTimingSession(t, report, TimingSbx, "0.162.1", TimingSucceeded)
 	raw, err := os.ReadFile(filepath.Join(dir, "stderr.log"))
 	if err != nil || string(raw) != "agent stderr without a newline" {
 		t.Errorf("stderr = %q, %v", raw, err)
@@ -177,26 +167,25 @@ echo '{"type":"result","subtype":"success"}'
 }
 
 func TestTimingSandboxRunsTheOrdinaryTaskWhenTheGuestRejectsTheTimingShell(t *testing.T) {
-	bin := agenttest.Script(t, "claude", `
-if [ "$1" = --version ]; then echo '2.1.353 (Claude Code)'; exit; fi
+	bin := timingCodexCLI(t, `
 echo launch >> "$TASK_SESSION_DIR/launches"
-IFS= read -r prompt
-[ "$prompt" = "task input" ]
-[ "$TASK_VALUE" = "granted value" ]
+[ "$TASK_VALUE" = "granted value" ] || exit 99
+[ -z "${CODEX_ROLLOUT_TRACE_ROOT-}" ] || exit 99
 printf 'task stderr' >&2
-echo '{"type":"result","subtype":"success","result":"task output","total_cost_usd":0.02}'
-`)
+`, `
+case "$line" in *'"text":"task input"'*) ;; *) exit 99 ;; esac
+`+successfulTimingTurn)
 	for _, mode := range []string{"ordinary", "timed"} {
 		t.Run(mode, func(t *testing.T) {
 			dir := realTempDir(t)
-			r := Runner{ClaudeBin: bin, SbxBin: fakeSbx(t)}
+			r := Runner{CodexBin: bin, SbxBin: fakeSbx(t)}
 			sbxDir := filepath.Dir(r.SbxBin)
 			if err := os.WriteFile(filepath.Join(sbxDir, "reject-exec-shell"), nil, 0o600); err != nil {
 				t.Fatal(err)
 			}
 			req := grantAll(Request{
-				Name: mode, Prompt: "task input\n", SessionDir: dir, Workspace: fakeWorkspace{dir: realTempDir(t)},
-				Profile: Profile{Name: "builder", Sandbox: SandboxSbx, VCSAccess: true, SandboxImage: "custom-template"},
+				Name: mode, Prompt: "task input", SessionDir: dir, Workspace: fakeWorkspace{dir: realTempDir(t)},
+				Profile: Profile{Name: "builder", Agent: AgentCodex, Sandbox: SandboxSbx, VCSAccess: true, SandboxImage: "custom-template"},
 				Env:     map[string]string{"TASK_SESSION_DIR": dir, "TASK_VALUE": "granted value"},
 			})
 			var reports []InvocationTiming
@@ -204,7 +193,7 @@ echo '{"type":"result","subtype":"success","result":"task output","total_cost_us
 				req.OnTiming = func(report InvocationTiming) { reports = append(reports, report) }
 			}
 			res, err := r.Run(t.Context(), req)
-			if err != nil || res == nil || res.IsError || res.ExitCode != 0 || res.ResultText != "task output" || !res.CostKnown || res.CostUSD != 0.02 {
+			if err != nil || res == nil || res.IsError || res.ExitCode != 0 || res.ResultText != "task output" || res.CostKnown {
 				t.Fatalf("run: %+v, %v", res, err)
 			}
 			for name, want := range map[string]string{"launches": "launch\n", "stderr.log": "task stderr"} {
@@ -219,15 +208,15 @@ echo '{"type":"result","subtype":"success","result":"task output","total_cost_us
 				if len(reports) != 1 {
 					t.Fatalf("reports = %+v, want one", reports)
 				}
-				assertTimingSession(t, reports[0], AgentClaude, TimingSbx, "2.1.353", TimingSucceeded, false, false)
+				assertUnknownTimingSession(t, reports[0], TimingSbx, "0.162.1", TimingSucceeded)
 			}
+			assertTimingStorageRemoved(t, dir)
 		})
 	}
 }
 
-func TestTimingReportsBothRestrictedFallbackLaunches(t *testing.T) {
+func TestTimingReportsCodexRestrictedFallback(t *testing.T) {
 	primary := agenttest.Script(t, "claude", `
-if [ "$1" = --version ]; then echo '2.1.320 (Claude Code)'; exit; fi
 echo '{"type":"result","subtype":"error","is_error":true,"result":"rate limit reached"}'
 `)
 	fallback := agenttest.Script(t, "codex", `
@@ -242,21 +231,17 @@ if [ "$1" = mcp ]; then echo '[]'; exit; fi
 		Name: "fallback", Profile: profile, Workspace: fakeWorkspace{dir: realTempDir(t)},
 		OnTiming: func(report InvocationTiming) { reports = append(reports, report) },
 	})
-	if err != nil || res == nil || len(reports) != 2 {
+	if err != nil || res == nil || len(reports) != 1 {
 		t.Fatalf("fallback: %+v, %v, reports %+v", res, err, reports)
 	}
-	assertTimingSession(t, reports[0], AgentClaude, TimingHost, "2.1.320", TimingFailed, true, false)
-	assertTimingSession(t, reports[1], AgentCodex, TimingHost, "0.162.1", TimingSucceeded, true, false)
-	if reports[0].ID == reports[1].ID {
-		t.Fatal("fallback reused invocation identity")
-	}
-	c := reports[1].Calls
+	assertUnknownTimingSession(t, reports[0], TimingHost, "0.162.1", TimingSucceeded)
+	c := reports[0].Calls
 	if len(c) != 1 || c[0].Kind != TimingMCPTool || c[0].ReportedDurationMS == nil || *c[0].ReportedDurationMS != 3 ||
 		!c[0].Interval.StartedAt.IsZero() || !c[0].Interval.EndedAt.IsZero() {
 		t.Errorf("recorded tools: %+v", c)
 	}
-	if reports[1].ModelCoverage.Level != TimingUnknown || reports[1].ToolCoverage.Level != TimingPartial {
-		t.Errorf("recorded turn coverage: %+v", reports[1])
+	if reports[0].ModelCoverage.Level != TimingUnknown || reports[0].ToolCoverage.Level != TimingPartial {
+		t.Errorf("recorded turn coverage: %+v", reports[0])
 	}
 	transcript, err := os.ReadFile(res.Transcript)
 	if err != nil || !strings.Contains(string(transcript), codexRecordedTurn[6]) {
@@ -372,7 +357,7 @@ func TestTimingCodexKeepsExecutionEvidenceThroughSandboxRemoval(t *testing.T) {
 			if err != nil || res == nil || res.IsError {
 				t.Fatalf("run: %+v, %v", res, err)
 			}
-			assertTimingSession(t, report, AgentCodex, placement, "0.136.0", TimingSucceeded, true, false)
+			assertUnknownTimingSession(t, report, placement, "0.136.0", TimingSucceeded)
 			assertCodexTiming(t, report)
 		})
 	}
@@ -419,7 +404,7 @@ func TestTimingCodexReturnsObservedCallsOnExitWithoutAResult(t *testing.T) {
 	}
 	select {
 	case report := <-reported:
-		assertTimingSession(t, report, AgentCodex, TimingSbx, "0.162.1", TimingCancelled, true, false)
+		assertUnknownTimingSession(t, report, TimingSbx, "0.162.1", TimingCancelled)
 		assertCodexTiming(t, report)
 	default:
 		t.Fatal("cancelled invocation did not report")
@@ -478,6 +463,9 @@ func assertCodexTiming(t *testing.T, report InvocationTiming) {
 		t.Errorf("coverage: %+v", report)
 	}
 	serialized, err := json.Marshal(report)
+	if err == nil && !strings.Contains(string(serialized), `"session":{}`) {
+		t.Errorf("unknown session boundaries entered JSON: %s", serialized)
+	}
 	if err != nil || strings.Contains(string(serialized), "PRIVATE") || strings.Contains(string(serialized), "thread-abc") ||
 		strings.Contains(string(serialized), "exec-0c1d") {
 		t.Errorf("private provider data reached the report: %s, %v", serialized, err)
@@ -564,44 +552,26 @@ cat <<'RECORDED'
 `+strings.Join(codexRecordedTurn[:len(codexRecordedTurn)-1], "\n")+"\nRECORDED\n"+after)
 }
 
-type timingStreamGate struct {
-	entered chan struct{}
-	resume  chan struct{}
-	once    sync.Once
-}
-
-func (g *timingStreamGate) Write(p []byte) (int, error) {
-	g.once.Do(func() { close(g.entered) })
-	<-g.resume
-	return len(p), nil
-}
-
-func TestTimingExitWithDelayedObservationKeepsOnlyTheLaunch(t *testing.T) {
+func TestTimingExitWithDelayedOutputDoesNotSupplyBoundaries(t *testing.T) {
 	if runtime.GOOS != "linux" {
-		t.Skip("uses Linux process state to establish exit while the stream is blocked")
+		t.Skip("uses Linux process state to establish exit before output drains")
 	}
 	for _, placement := range []TimingPlacement{TimingHost, TimingSbx} {
 		t.Run(string(placement), func(t *testing.T) {
 			dir := realTempDir(t)
 			pidFile := filepath.Join(dir, "cli.pid")
-			body := ""
-			if placement == TimingSbx {
-				body = `printf '%s\n' "$PPID" > "$TASK_SESSION_DIR/supervisor.pid"
-kill -STOP "$PPID"
-`
-			}
-			bin := agenttest.Script(t, "claude", `
-if [ "$1" = --version ]; then echo '2.1.353 (Claude Code)'; exit; fi
-`+body+`
-printf '%s\n' "$$" > "$CLI_PID_FILE"
-echo '{"type":"result","subtype":"success"}'
+			release := filepath.Join(dir, "release")
+			bin := timingCodexCLI(t, "", `
+printf '%s\n' "$$" > "$TASK_SESSION_DIR/cli.pid"
+(
+    while [ ! -f "$TASK_SESSION_DIR/release" ]; do sleep 0.01; done
+`+strings.TrimSuffix(successfulTimingTurn, "cat >/dev/null\n")+`
+) </dev/null &
 `)
-			gate := &timingStreamGate{entered: make(chan struct{}), resume: make(chan struct{})}
-			release := sync.OnceFunc(func() { close(gate.resume) })
-			defer release()
-			r := Runner{ClaudeBin: bin, Stream: gate}
-			req := Request{Name: "slow-consumer", SessionDir: dir, Workspace: fakeWorkspace{dir: realTempDir(t)},
-				Profile: Profile{Name: "builder"}, Env: map[string]string{"CLI_PID_FILE": pidFile, "TASK_SESSION_DIR": dir}}
+			defer func() { _ = os.WriteFile(release, nil, 0o600) }()
+			r := Runner{CodexBin: bin}
+			req := Request{Name: "delayed-output", SessionDir: dir, Workspace: fakeWorkspace{dir: realTempDir(t)},
+				Profile: codexRole("gpt-5"), Env: map[string]string{"TASK_SESSION_DIR": dir}}
 			if placement == TimingSbx {
 				req.Profile.Sandbox = SandboxSbx
 				r.SbxBin = fakeSbx(t)
@@ -613,71 +583,43 @@ echo '{"type":"result","subtype":"success"}'
 				_, err := r.Run(t.Context(), grantAll(req))
 				done <- err
 			}()
-			select {
-			case <-gate.entered:
-			case err := <-done:
-				t.Fatalf("run ended before writing to the stream: %v", err)
-			case <-time.After(10 * time.Second):
-				t.Fatal("stream did not receive the CLI result")
-			}
-			pid, err := os.ReadFile(pidFile)
-			if err != nil {
-				t.Fatal(err)
-			}
-			var resumeSupervisor func()
-			if placement == TimingSbx {
-				parent, err := os.ReadFile(filepath.Join(dir, "supervisor.pid"))
+			eventually(t, "CLI exit while its child holds stdout open", func() bool {
+				pid, err := os.ReadFile(pidFile)
 				if err != nil {
-					t.Fatal(err)
+					return false
 				}
-				parentPID, err := strconv.Atoi(strings.TrimSpace(string(parent)))
-				if err != nil {
-					t.Fatal(err)
-				}
-				resumeSupervisor = sync.OnceFunc(func() {
-					if err := syscall.Kill(parentPID, syscall.SIGCONT); err != nil {
-						t.Errorf("resume supervisor: %v", err)
-					}
-				})
-				defer resumeSupervisor()
-			}
-			eventually(t, "CLI exit with the stream still blocked", func() bool {
 				stat, err := os.ReadFile(filepath.Join("/proc", strings.TrimSpace(string(pid)), "stat"))
 				return os.IsNotExist(err) || strings.HasPrefix(string(stat[strings.LastIndexByte(string(stat), ')')+1:]), " Z ")
 			})
-			exitedBy := time.Now()
-			if resumeSupervisor != nil {
-				resumeSupervisor()
+			select {
+			case err := <-done:
+				t.Fatalf("run returned before its child sent the terminal event: %v", err)
+			default:
 			}
-			release()
+			if err := os.WriteFile(release, nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
 			if err := <-done; err != nil {
 				t.Fatal(err)
 			}
-			var report InvocationTiming
 			select {
-			case report = <-reports:
+			case report := <-reports:
+				assertUnknownTimingSession(t, report, placement, "0.162.1", TimingSucceeded)
 			default:
 				t.Fatal("run returned before the timing callback")
-			}
-			assertTimingSession(t, report, AgentClaude, placement, "2.1.353", TimingSucceeded, true, false)
-			if report.Session.StartedAt.After(exitedBy) {
-				t.Errorf("confirmed launch %v followed observed exit by %v", report.Session.StartedAt, exitedBy)
 			}
 		})
 	}
 }
 
-func TestTimingDistinguishesWrapperFailureFromEarlyCLIExit(t *testing.T) {
-	for _, placement := range []TimingPlacement{TimingConfinedHost, TimingSbx} {
+func TestTimingDoesNotTreatWrapperStartAsCLILaunch(t *testing.T) {
+	for _, sandbox := range []string{SandboxSbx, SandboxNone} {
 		for _, outcome := range []string{"exec-failure", "early-exit", "profile-rejection"} {
-			if placement == TimingSbx && outcome == "profile-rejection" {
+			if sandbox == SandboxSbx && outcome == "profile-rejection" {
 				continue
 			}
-			t.Run(string(placement)+"/"+outcome, func(t *testing.T) {
-				cli := agenttest.Script(t, "claude", `
-if [ "$1" = --version ]; then echo '2.1.353 (Claude Code)'; exit; fi
-exit 127
-`)
+			t.Run(sandbox+"/"+outcome, func(t *testing.T) {
+				cli := timingCodexCLI(t, "exit 127\n", "")
 				if outcome == "exec-failure" {
 					if err := os.WriteFile(cli, []byte("#!/nonexistent-agentcore-interpreter\n"), 0o755); err != nil {
 						t.Fatal(err)
@@ -685,10 +627,13 @@ exit 127
 				}
 				l := newConfinedLayout(t)
 				req := l.turn()
+				req.Profile.Agent = AgentCodex
+				req.Profile.Sandbox = sandbox
 				req.Env["TASK_SESSION_DIR"] = l.session
-				r := Runner{ClaudeBin: cli}
-				if placement == TimingSbx {
-					req.Profile.Sandbox = SandboxSbx
+				r := Runner{CodexBin: cli}
+				placement := TimingConfinedHost
+				if sandbox == SandboxSbx {
+					placement = TimingSbx
 					r.SbxBin = fakeSbx(t)
 				} else {
 					req.Profile.Confine = true
@@ -705,23 +650,18 @@ exit 127
 				if err != nil || res == nil || !res.IsError || res.ExitCode != 127 {
 					t.Fatalf("run = %+v, %v", res, err)
 				}
-				if outcome == "early-exit" {
-					if len(reports) != 1 {
-						t.Fatalf("launched CLI reports = %+v", reports)
-					}
-					assertTimingSession(t, reports[0], AgentClaude, placement, "2.1.353", TimingFailed, true, false)
-					return
-				}
-				if outcome == "exec-failure" {
-					if len(reports) != 0 {
-						t.Errorf("failed CLI exec produced reports: %+v", reports)
-					}
-					return
+				version := "0.162.1"
+				if outcome != "early-exit" {
+					version = ""
 				}
 				if len(reports) != 1 {
-					t.Fatalf("rejected profile reports = %+v, want one report with unknown boundaries", reports)
+					t.Fatalf("reports = %+v, want one with unknown boundaries", reports)
 				}
-				assertTimingSession(t, reports[0], AgentClaude, placement, "", TimingFailed, false, false)
+				assertUnknownTimingSession(t, reports[0], placement, version, TimingFailed)
+				if len(reports[0].Calls) != 0 {
+					t.Errorf("wrapper exit produced calls: %+v", reports[0])
+				}
+				assertTimingStorageRemoved(t, l.session)
 			})
 		}
 	}
@@ -731,17 +671,19 @@ func TestTimingSkipsOtherBackendsContainersAndOptOut(t *testing.T) {
 	for _, mode := range []string{"other-backend", "container", "opt-out"} {
 		t.Run(mode, func(t *testing.T) {
 			dir := realTempDir(t)
-			body := `
+			bin := agenttest.Script(t, "codex", `
 if [ "$1" = --version ]; then
     touch "$TASK_SESSION_DIR/unexpected-version-probe"
+    exit 1
 fi
-echo '{"type":"result","subtype":"success"}'
-`
-			r := Runner{ClaudeBin: agenttest.Script(t, "claude", body), PiBin: agenttest.Script(t, "pi", body+`
+[ -z "${CODEX_ROLLOUT_TRACE_ROOT-}" ] || exit 99
+`+codexAppServerHandshake("same", "turn-1")+successfulTimingTurn)
+			r := Runner{CodexBin: bin, PiBin: agenttest.Script(t, "pi", `
+if [ "$1" = --version ]; then touch "$TASK_SESSION_DIR/unexpected-version-probe"; exit 1; fi
 echo '{"type":"message_end","message":{"role":"assistant","stopReason":"stop"}}'
 `)}
 			req := Request{Name: mode, SessionDir: dir, Workspace: fakeWorkspace{dir: realTempDir(t)},
-				Profile: Profile{Name: "builder"}, Env: map[string]string{"TASK_SESSION_DIR": dir},
+				Profile: codexRole("gpt-5"), Env: map[string]string{"TASK_SESSION_DIR": dir},
 				OnTiming: func(r InvocationTiming) { t.Errorf("excluded run produced a timing report: %+v", r) }}
 			switch mode {
 			case "other-backend":
@@ -778,7 +720,7 @@ if [ "$1" = --version ]; then echo 'codex-cli 0.162.2'; exit; fi
 	if err != nil || res == nil || res.IsError {
 		t.Fatalf("run = %+v, %v", res, err)
 	}
-	assertTimingSession(t, report, AgentCodex, TimingHost, "0.162.2", TimingSucceeded, true, false)
+	assertUnknownTimingSession(t, report, TimingHost, "0.162.2", TimingSucceeded)
 	if !slices.Contains(report.ModelCoverage.Reasons, TimingUnsupportedVersion) ||
 		report.ModelCoverage.Level != TimingUnknown || report.ToolCoverage.Level != TimingUnknown || len(report.Calls) != 0 {
 		t.Errorf("unsupported version produced call timing: %+v", report)

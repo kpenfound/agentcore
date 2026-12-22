@@ -407,9 +407,6 @@ func (claudeBackend) consume(r *Runner, stdout io.Reader, transcript io.Writer, 
 	err := r.tee(stdout, transcript, func(line []byte, typ string) {
 		switch typ {
 		case "system", "assistant":
-			if typ == "system" && r.timing != nil {
-				r.timing.claudeInit(line)
-			}
 			var m streamModel
 			if err := json.Unmarshal(line, &m); err != nil {
 				return

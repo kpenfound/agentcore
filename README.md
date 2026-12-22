@@ -74,13 +74,14 @@ The caller also supplies:
 
 ### Measure invocation timing
 
-Set `Request.OnTiming` for Claude Code or Codex on the host, a confined
-host, or sbx. The callback receives an `agent.InvocationTiming` before
-`Runner.Run`, `Runner.RunRestricted` or a prepared session's `Run` returns,
-including runs that return an error without a `Result`. Each invocation
-has its own opaque ID, including retries, fallbacks and resumes. Call IDs
-are opaque and local to that invocation. Synchronize callbacks that write
-to shared state.
+Set `Request.OnTiming` for Codex on the host, a confined host, or sbx.
+The callback receives an `agent.InvocationTiming` before `Runner.Run`,
+`Runner.RunRestricted` or a prepared session's `Run` returns, including
+interrupted runs that return an error without a `Result`. Each invocation
+has an opaque ID, including retries, fallbacks and resumes. Call IDs are
+opaque and local to that invocation. Synchronize callbacks that write to
+shared state. Claude Code timing is deferred and its telemetry settings
+remain under caller and provider control.
 
 ```go
 req.OnTiming = func(timing agent.InvocationTiming) {
@@ -90,57 +91,26 @@ req.OnTiming = func(timing agent.InvocationTiming) {
 result, err := runner.Run(ctx, req)
 ```
 
-Session and call intervals use half-open UTC boundaries
-`[StartedAt, EndedAt)`. A zero timestamp means the boundary is unknown.
-For direct host and Landlock launches, the runner records its launch clock
-when process start succeeds. Seatbelt and sbx use a supervisor that records
-the launch on the execution machine after confirming exec succeeded. It
-requires `/bin/sh` and `/usr/bin/python3` within the existing grants.
-In sbx, a short probe checks that the guest can execute the optional shell.
-If the probe fails or cannot confirm readiness, the runner uses the ordinary
-task command. When the supervisor is unavailable or its launch record is
-lost, the launch boundary stays unknown.
-
-For both backends, all three placements leave `Session.EndedAt` unset
-and report unknown session coverage. Process notifications and waits
-confirm exit, and their delivery can follow exit by an arbitrary delay.
-Reports retain observed launch timestamps and independent call
-observations. Use `Result.StartedAt` and `Result.Duration` for the broader
-runner lifecycle. Timing outcomes follow the runner's decision, including
-cancellation with a caller-supplied cause. See the
-[offline execution clock checks](agent/testdata/execution-clock/README.md).
+Observed intervals use half-open UTC boundaries `[StartedAt, EndedAt)`.
+An unset timestamp means the boundary is unknown. The runner leaves both
+session boundaries unset on every placement. A start call can confirm
+dispatch, and a wait can confirm exit after an unbounded observation
+delay. Neither supplies an execution timestamp. Wrapper failures can
+produce reports with unknown coverage. Use `Result.StartedAt` and
+`Result.Duration` for the broader runner lifecycle. The execution clock
+source and estimate limits are pending deployment confirmation and
+agreement with consumers. [Execution clock and deployment evidence](agent/testdata/execution-clock/README.md)
 
 Read `SessionCoverage`, `ModelCoverage` and `ToolCoverage` separately.
-`complete` session coverage requires both boundaries on the execution clock.
-`partial` call coverage means some evidence exists and the full set of
-calls is unproven. `unknown` means the signal is absent. An execution
-duration with an unknown interval has no position on the session clock.
-Calls can overlap. Complete call coverage and measured zero both require
-authoritative accounting for the invocation's full set of calls. Treat
-the residual session time as unknown when call coverage is incomplete.
+`partial` call coverage means evidence exists and the full set of calls
+is unproven. `unknown` means usable evidence for the signal is absent.
+An execution duration with an unknown interval has no position on the
+session clock. Calls can overlap. Complete call coverage and measured
+zero both require authoritative accounting for the invocation's full set
+of calls. Treat the residual session time as unknown when call coverage
+is incomplete.
 
-**Claude Code.** Model and tool coverage is unknown on the host, under
-confinement and in sbx. Agentcore preserves the CLI's export settings and
-opens no collector. Private collection requires control of the effective
-route and content settings through the CLI's exit flush. The host
-environment and confinement grants leave managed policy in effect.
-Claude can use cached policy at startup and fetch changes during a run.
-An Enterprise Admin Console collector can override local OTLP settings.
-[Claude telemetry precedence](https://code.claude.com/docs/en/monitoring-usage#how-managed-settings-lock-the-otlp-destination) · [Server-managed settings](https://code.claude.com/docs/en/server-managed-settings#fetch-and-caching-behavior)
-
-The offline Claude fixture has a private exporter with no managed policy
-sources. It exercises timed `api_request` events for individual tries,
-including the behavior documented in the 2.1.349 release notes for
-stopped and retried responses. The fixture identifies itself as 2.1.353.
-`api_error` can describe retry exhaustion and does not establish one
-try, even when it reports an attempt count of one. Retry-inclusive and
-ambiguous `llm_request` spans belong in `LogicalRequests`. Only an
-unambiguous single-try span can supply an interval in `Calls`.
-`tool.execution` measures the tool body separately from permission.
-Batched exports can omit observations at forced exit.
-[Claude monitoring](https://code.claude.com/docs/en/monitoring-usage#traces-beta) · [Claude Code 2.1.349 release notes](https://github.com/anthropics/claude-code/blob/v2.1.353/CHANGELOG.md#21349)
-
-**Codex.** Call extraction supports 0.136.0 and 0.162.1 on the host, under
+Call extraction supports 0.136.0 and 0.162.1 on the host, under
 confinement and in sbx. Rollout inference events can establish provider
 request intervals, including failure and cancellation. For tools the
 runner uses verified native runtime boundaries and command or MCP execution
@@ -155,9 +125,13 @@ unified-exec launch marker can anchor its duration.
 
 Rollout tracing requires a host-backed, writable session directory
 in the turn's grants. In sbx the runner checks the guest's access to
-an invocation marker there before enabling tracing. Codex writes a
-private diagnostic bundle that can contain requests, responses and tool
-data. This adds disk and I/O costs proportional to the CLI's diagnostic
+an invocation marker there before enabling tracing through the guest shell.
+If the shell is unavailable, the runner dispatches the ordinary command
+and can still collect app-server observations. The runner preserves any
+caller-supplied rollout destination and reads only its own private
+directory. A version probe runs in the execution placement before dispatch.
+Codex writes a private diagnostic bundle that can contain requests,
+responses and tool data. This adds disk and I/O costs proportional to the CLI's diagnostic
 output. The runner reads bounded timing metadata from the event log and
 referenced runtime records, preserves the app-server transcript format
 and removes the private directory before the callback, including on
@@ -169,10 +143,9 @@ is lost. [Codex 0.136.0 rollout format](https://github.com/openai/codex/tree/rus
 On each local or fleet worker, run the configured executable with
 `--version` in the placement used by the turn. Enable the callback
 for a turn known to make model, native tool and MCP calls. Inspect the
-reported version, boundaries and coverage. For Claude, verify session
-timing independently of the worker's effective telemetry policy. The
-fixtures exercise documented signals. The worker's report determines
-which supported signals reached that invocation.
+reported version, call boundaries and coverage. The fixtures exercise
+documented signals. The worker's report determines which supported
+signals reached that invocation.
 
 ### Price codex sessions
 

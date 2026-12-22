@@ -150,12 +150,15 @@ func TestCodexCostCap(t *testing.T) {
 			}
 			runner, req, record := codexUsageSession(t, script)
 			req.CostCapUSD = 0.48
+			var timing InvocationTiming
+			req.OnTiming = func(report InvocationTiming) { timing = report }
 			req.Profile.Timeout = 10 * time.Second
 			res, err := runner.Run(context.Background(), req)
 			if err != nil {
 				t.Fatal(err)
 			}
 			assertCapped(t, res, 0.48)
+			assertUnknownTimingSession(t, timing, TimingHost, "", TimingCostCapped)
 			assertDerivedCost(t, res, "gpt-5", 0.48)
 			if ending == "wait for interrupt" && !linesContain(agenttest.ReadCodexAppServerRecord(t, record).Lines, `"method":"turn/interrupt"`) {
 				t.Error("the app server never received turn/interrupt")

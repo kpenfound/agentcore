@@ -7,7 +7,6 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"flag"
 	"fmt"
 	"log/slog"
@@ -16,17 +15,12 @@ import (
 	"runtime"
 	"slices"
 	"strings"
-	"time"
 
 	"github.com/kpenfound/agentcore/agent"
 	"github.com/kpenfound/agentcore/vcs"
 )
 
-const probes = `if [ "$1" = --version ]; then
-  echo '2.1.353 (Claude Code)'
-  exit
-fi
-cat >/dev/null
+const probes = `cat >/dev/null
 probe() {
   name="$1"; shift
   if "$@" >/dev/null 2>&1; then echo "$name allowed"; else echo "$name denied"; fi >> {out}/probes.txt
@@ -50,7 +44,6 @@ echo '{"type":"result","subtype":"success"}'
 func main() {
 	sandbox := flag.String("sandbox", agent.SandboxNone, "host sandbox of the turn: none or claude")
 	vcsGranted := flag.Bool("vcs", false, "grant VCS, which leaves git reachable")
-	timing := flag.Bool("timing", false, "request a timing report for the confined turn")
 	flag.Parse()
 	if runtime.GOOS != "darwin" {
 		fail("seatbelt-check runs on macOS; this is %s", runtime.GOOS)
@@ -74,7 +67,7 @@ func main() {
 	check(os.WriteFile(claude, []byte("#!/bin/sh\n"+script), 0o755))
 
 	r := &agent.Runner{ClaudeBin: claude, Logger: slog.New(slog.NewTextHandler(os.Stderr, nil))}
-	req := agent.Request{
+	res, err := r.Run(context.Background(), agent.Request{
 		Workspace:  vcs.Directory(work),
 		SessionDir: session,
 		Profile:    agent.Profile{Name: "seatbelt-check", Sandbox: *sandbox, Confine: true, VCSAccess: *vcsGranted},
@@ -88,34 +81,13 @@ func main() {
 				{Path: out, Access: agent.ReadWrite},
 			},
 		},
-	}
-	var reports []agent.InvocationTiming
-	if *timing {
-		req.OnTiming = func(report agent.InvocationTiming) { reports = append(reports, report) }
-	}
-	res, err := r.Run(context.Background(), req)
+	})
 	if err != nil {
 		fail("run: %v", err)
 	}
 	if res.IsError {
 		stderr, _ := os.ReadFile(filepath.Join(session, "stderr.log"))
 		fail("the turn failed (%s): %s", res.ErrorSubtype, stderr)
-	}
-	if *timing {
-		if len(reports) != 1 {
-			fail("got %d timing reports, want one", len(reports))
-		}
-		report := reports[0]
-		data, err := json.Marshal(report)
-		check(err)
-		fmt.Println(string(data))
-		if report.ID == "" || report.Backend != agent.AgentClaude || report.Version != "2.1.353" ||
-			report.Placement != agent.TimingConfinedHost || report.Outcome != agent.TimingSucceeded ||
-			!report.Session.EndedAt.IsZero() || !report.Session.StartedAt.IsZero() && report.Session.StartedAt.Location() != time.UTC ||
-			report.SessionCoverage.Level != agent.TimingUnknown || !slices.Contains(report.SessionCoverage.Reasons, agent.TimingMissingBoundary) ||
-			report.ModelCoverage.Level != agent.TimingUnknown || report.ToolCoverage.Level != agent.TimingUnknown {
-			fail("unexpected confined turn timing")
-		}
 	}
 
 	git := "denied"

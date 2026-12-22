@@ -461,7 +461,7 @@ func (t *codexTiming) collect(inv *invocationTiming) ([]TimingReason, []TimingRe
 		if !allowed[key.codexScope] || matched[key] || !item.hasDuration() {
 			continue
 		}
-		inv.addCall(CallTiming{Kind: item.kind, ReportedDurationMS: item.duration, Outcome: item.outcome}, false)
+		inv.addCall(CallTiming{Kind: item.kind, ReportedDurationMS: item.duration, Outcome: item.outcome})
 	}
 	if t.incomplete || !t.closed || inv.report.Outcome != TimingSucceeded {
 		model = append(model, TimingIncompleteSource)
@@ -597,7 +597,7 @@ func (r *codexRollout) collect(t *codexTiming, inv *invocationTiming, allowed ma
 		}
 	}
 	for _, key := range modelOrder {
-		inv.addCall(*models[key], false)
+		inv.addCall(*models[key])
 	}
 	aliases := make(map[codexItemKey]codexItemKey)
 	for _, key := range toolOrder {
@@ -743,7 +743,7 @@ func (tool *codexRuntimeTool) collect(t *codexTiming, key codexItemKey, aliases 
 			}
 			seenIntervals[call.Interval] = true
 		}
-		inv.addCall(call, false)
+		inv.addCall(call)
 	}
 	return valid
 }
