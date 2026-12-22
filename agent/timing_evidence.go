@@ -18,6 +18,8 @@ const (
 	timingExitEvent    = "process_exit_event"
 	timingSpawnBracket = "spawn_bracket"
 	timingExitBracket  = "child_exit_bracket"
+	timingInference    = "rollout_inference"
+	timingToolRuntime  = "rollout_runtime"
 )
 
 type TimingBoundaryEvidence struct {
@@ -90,10 +92,43 @@ func (t InvocationTiming) ValidateSession() bool {
 		inflation := a + b
 		minimum := t.Session.EndedAt.UnixMilli() - t.Session.StartedAt.UnixMilli() - inflation
 		return inflation > 0 && inflation == *e.MaxDurationInflationMS &&
-			inflation <= 100 && minimum > 0 && 100*inflation <= minimum
+			inflation <= 100 && minimum > 0 && 100*inflation <= minimum && !t.hasCallOutsideSession()
 	default:
 		return false
 	}
+}
+
+// Check only established execution edges on the invocation's clock. An
+// individual edge can survive a missing counterpart. Reversed pairs and
+// diagnostic observations do not prove either edge of an execution.
+func (t InvocationTiming) hasCallOutsideSession() bool {
+	for _, c := range t.Calls {
+		if c.ID == "" || c.Observed != nil {
+			continue
+		}
+		switch c.Source {
+		case timingInference:
+			if c.Kind != TimingModel {
+				continue
+			}
+		case timingToolRuntime:
+			if c.Kind != TimingNativeTool && c.Kind != TimingMCPTool {
+				continue
+			}
+		default:
+			continue
+		}
+		start, end := c.Interval.StartedAt, c.Interval.EndedAt
+		validStart, validEnd := validTimingTime(start), validTimingTime(end)
+		if validStart && validEnd && end.Before(start) {
+			continue
+		}
+		if validStart && (start.Before(t.Session.StartedAt) || start.After(t.Session.EndedAt)) ||
+			validEnd && (end.Before(t.Session.StartedAt) || end.After(t.Session.EndedAt)) {
+			return true
+		}
+	}
+	return false
 }
 
 func estimatedEdge(edge *TimingBoundaryEvidence, bracket, direct string, limit *int64) bool {

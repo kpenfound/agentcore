@@ -98,6 +98,9 @@ launch to exit and can include up to the reported
 `max_duration_inflation_ms` of pre-launch and post-exit observation time.
 The limit is 100 ms and 1% of the minimum possible lifetime per
 invocation. Short runs and delayed observations can exceed the limit.
+An established model or tool execution edge outside the enclosure
+invalidates the estimate. Keep the brackets and calls for coverage
+reporting and exclude that invocation from elapsed-time breakdowns.
 Read rejected or unmatched readings in `SessionEvidence.Observed`.
 `Result.StartedAt` and `Result.Duration` describe the broader runner
 lifecycle. [Schema 1 examples and deployment checks](agent/testdata/execution-clock/README.md)
@@ -138,8 +141,12 @@ bounded local parsing. The observer sends only allowlisted timing
 metadata in authenticated frames, separate from the app-server
 transcript. It removes its directory after extraction. Hard removal
 discards guest storage and the runner retains observations already
-received. Without capture, supported app-server item durations can
-still supply partial evidence.
+received. The observer sends the CLI exit status before finalizing
+capture. When the runner receives that status before interruption, the
+CLI status governs the outcome through cleanup. If final extraction or
+frame delivery runs out of time, the runner reports incomplete call
+coverage. Without capture, supported app-server item durations can still
+supply partial evidence.
 
 Verify the installed executable, launch path and guest clock on each
 local and fleet worker. Run an opted-in turn that uses model requests

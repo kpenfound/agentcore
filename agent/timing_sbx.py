@@ -132,15 +132,18 @@ class Frames:
             else:
                 session_seq += 1
                 message["seq"] = session_seq
-            raw = json.dumps(message, separators=(",", ":")).encode()
-            encoded = base64.urlsafe_b64encode(raw).rstrip(b"=")
-            signature = hmac.digest(self.key, encoded, "sha256").hex().encode()
-            frame = b"\x1eagentcore-timing:" + signature + b"." + encoded + b"\n"
-            try:
-                if len(frame) > 4096 or os.write(2, frame) != len(frame):
-                    return
-            except OSError:
+            if not self.write_frame(message):
                 return
+
+    def write_frame(self, message):
+        raw = json.dumps(message, separators=(",", ":")).encode()
+        encoded = base64.urlsafe_b64encode(raw).rstrip(b"=")
+        signature = hmac.digest(self.key, encoded, "sha256").hex().encode()
+        frame = b"\x1eagentcore-timing:" + signature + b"." + encoded + b"\n"
+        try:
+            return len(frame) <= 4096 and os.write(2, frame) == len(frame)
+        except OSError:
+            return False
 
     def close(self):
         self.queue.put_nowait(None)
@@ -190,6 +193,7 @@ class Rollout:
         self.records = 0
         self.loss = False
         self.stop = threading.Event()
+        self.abandon = threading.Event()
 
     def watch(self):
         try:
@@ -209,6 +213,8 @@ class Rollout:
     def scan(self, final):
         with os.scandir(self.root) as entries:
             for i, entry in enumerate(itertools.islice(entries, 65)):
+                if self.abandon.is_set():
+                    break
                 if i == 64:
                     self.loss = True
                     break
@@ -249,7 +255,7 @@ class Rollout:
                 self.loss = True
                 return
             log.seek(offset)
-            while self.budget and self.records < RECORD_LIMIT:
+            while self.budget and self.records < RECORD_LIMIT and not self.abandon.is_set():
                 limit = min(LINE_LIMIT, self.budget)
                 line = log.readline(limit)
                 if not line:
@@ -478,17 +484,24 @@ def run():
                 frames.send("loss")
     try:
         code = supervise(argv, env, frames, clock)
+        # Send the actual wait status before optional finalization, without
+        # queuing behind rollout frames. Each frame is a single pipe write.
+        frames.write_frame(dict(kind="terminal", seq=1, status=code))
     finally:
         clock.close()
+        complete = True
         if worker is not None:
             recorder.stop.set()
-            worker.join()
+            worker.join(timeout=0.25)
+            if worker.is_alive():
+                complete = False
+                recorder.abandon.set()
         if root is not None:
             try:
                 shutil.rmtree(root)
-            except OSError:
+            except (OSError, RecursionError):
                 frames.send("loss")
-        frames.send("done")
+        frames.send("done" if complete else "loss")
         frames.close()
     if code < 0:
         sig = -code

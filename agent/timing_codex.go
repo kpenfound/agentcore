@@ -691,7 +691,7 @@ func (r *codexRollout) collect(t *codexTiming, inv *invocationTiming, allowed ma
 			key := codexModelKey{scope: s, id: id}
 			call := models[key]
 			if call == nil {
-				call = &codexModelTiming{call: CallTiming{Kind: TimingModel, Source: "rollout_inference"}}
+				call = &codexModelTiming{call: CallTiming{Kind: TimingModel, Source: timingInference}}
 				models[key] = call
 				modelOrder = append(modelOrder, key)
 			}
@@ -846,17 +846,17 @@ func (tool *codexRuntimeTool) collect(t *codexTiming, key codexItemKey, aliases 
 			pending = CallTiming{}
 		case tool.mcp && e.kind == TimingMCPTool && e.duration != nil:
 			if mcp.ReportedDurationMS == nil {
-				mcp = CallTiming{Kind: TimingMCPTool, ReportedDurationMS: e.duration, Outcome: e.outcome, Source: "rollout_runtime"}
+				mcp = CallTiming{Kind: TimingMCPTool, ReportedDurationMS: e.duration, Outcome: e.outcome, Source: timingToolRuntime}
 			}
 		case !tool.mcp && e.kind == TimingNativeTool && event.Payload.Type == "tool_call_runtime_started":
 			if !pending.Interval.StartedAt.IsZero() && !pending.Interval.StartedAt.Equal(e.at) {
 				calls = append(calls, pending)
 			}
-			pending = CallTiming{Kind: TimingNativeTool, Interval: TimingInterval{StartedAt: e.at}, Source: "rollout_runtime"}
+			pending = CallTiming{Kind: TimingNativeTool, Interval: TimingInterval{StartedAt: e.at}, Source: timingToolRuntime}
 		case !tool.mcp && e.kind == TimingNativeTool:
 			if !e.at.IsZero() || e.duration != nil || !pending.Interval.StartedAt.IsZero() {
 				pending.Kind = TimingNativeTool
-				pending.Source = "rollout_runtime"
+				pending.Source = timingToolRuntime
 				pending.Interval.EndedAt, pending.ReportedDurationMS, pending.Outcome = e.at, e.duration, e.outcome
 				calls = append(calls, pending)
 			}

@@ -47,6 +47,7 @@ const (
 	TimingCleanupFailed       TimingReason = "cleanup_failed"
 	TimingClockUnverified     TimingReason = "clock_unverified"
 	TimingUncertaintyExceeded TimingReason = "uncertainty_exceeded"
+	TimingCallOutsideSession  TimingReason = "call_outside_session"
 )
 
 type TimingCoverage struct {
@@ -194,6 +195,11 @@ func (t *invocationTiming) finish(callback func(InvocationTiming), result *Resul
 		t.report.SessionCoverage.Reasons = append(t.report.SessionCoverage.Reasons, TimingUnavailable)
 	}
 	model, tool := t.codex.collect(t)
+	if t.report.SessionEvidence.Quality == TimingBounded && t.report.hasCallOutsideSession() {
+		t.report.Session = TimingInterval{}
+		t.report.SessionEvidence.Quality = TimingQualityUnknown
+		t.report.SessionCoverage = TimingCoverage{Level: TimingUnknown, Reasons: []TimingReason{TimingCallOutsideSession}}
+	}
 	if cleanupErr != nil {
 		model = append(model, TimingCleanupFailed)
 		tool = append(tool, TimingCleanupFailed)

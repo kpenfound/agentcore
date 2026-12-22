@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"io"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -56,6 +57,7 @@ func (s *sandbox) observeCommand(ctx context.Context, bin string, args []string)
 type sbxTimingFrame struct {
 	Seq     uint64               `json:"seq"`
 	Kind    string               `json:"kind"`
+	Status  *int                 `json:"status,omitempty"`
 	Bounds  [2]int64             `json:"bounds,omitempty"`
 	Reason  TimingReason         `json:"reason,omitempty"`
 	Bundle  string               `json:"bundle,omitempty"`
@@ -63,7 +65,15 @@ type sbxTimingFrame struct {
 	Runtime *codexRuntimePayload `json:"runtime,omitempty"`
 }
 
+type sbxTerminalStatus struct {
+	code         int
+	interruption error
+}
+
 type sbxTiming struct {
+	runCtx      context.Context
+	terminalMu  sync.Mutex
+	terminal    *sbxTerminalStatus
 	id          string
 	key         [32]byte
 	stderr      io.Writer
@@ -84,6 +94,33 @@ type sbxTiming struct {
 func (g *sbxTiming) authenticate(stdin io.Writer) error {
 	_, err := io.WriteString(stdin, hex.EncodeToString(g.key[:])+"\n")
 	return err
+}
+
+func (g *sbxTiming) terminalStatus() *sbxTerminalStatus {
+	if g == nil {
+		return nil
+	}
+	g.terminalMu.Lock()
+	defer g.terminalMu.Unlock()
+	return g.terminal
+}
+
+func (g *sbxTiming) recordTerminal(f sbxTimingFrame) {
+	if f.Seq != 1 || f.Status == nil || *f.Status < -64 || *f.Status > 255 || g.runCtx == nil {
+		return
+	}
+	g.terminalMu.Lock()
+	defer g.terminalMu.Unlock()
+	if g.terminal != nil {
+		return
+	}
+	// Receipt while the host context is live proves that the child exited
+	// before interruption, independently of guest clocks and timing quality.
+	interruption := g.runCtx.Err()
+	if deadline, ok := g.runCtx.Deadline(); interruption == nil && ok && !time.Now().Before(deadline) {
+		interruption = context.DeadlineExceeded
+	}
+	g.terminal = &sbxTerminalStatus{code: *f.Status, interruption: interruption}
 }
 
 // Write separates authenticated frames from CLI stderr. False prefixes and
@@ -147,6 +184,10 @@ func (g *sbxTiming) receive(body []byte) bool {
 	var f sbxTimingFrame
 	if err != nil || json.Unmarshal(payload, &f) != nil || f.Seq == 0 {
 		g.lost, g.conflict = true, true
+		return true
+	}
+	if f.Kind == "terminal" {
+		g.recordTerminal(f)
 		return true
 	}
 	last := &g.lastSession

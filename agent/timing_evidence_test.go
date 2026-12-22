@@ -207,4 +207,35 @@ func TestTimingPublishedExchange(t *testing.T) {
 		!measured.Calls[0].Interval.Valid() || measured.Calls[1].Interval.Valid() {
 		t.Fatalf("published example differs from the shared session rule: %+v", reports)
 	}
+	start, end := measured.Session.StartedAt, measured.Session.EndedAt
+	anchor := CallTiming{ID: "call", Kind: TimingModel, Source: timingInference}
+	anchor.Interval = TimingInterval{StartedAt: start.Add(time.Second), EndedAt: end}
+	beyond := anchor
+	beyond.Interval.EndedAt = end.Add(time.Millisecond)
+	reversed := beyond
+	reversed.Interval.StartedAt = beyond.Interval.EndedAt.Add(time.Millisecond)
+	unverified := beyond
+	unverified.Source = "app_server_duration"
+	observed := beyond
+	observed.Observed = &observed.Interval
+	for _, tc := range []struct {
+		name string
+		call CallTiming
+		want bool
+	}{
+		{"call ending at outer edge", anchor, true},
+		{"execution beyond outer edge", beyond, false},
+		{"reversed pair", reversed, true},
+		{"unverified source", unverified, true},
+		{"discarded observations", observed, true},
+		{"unanchored duration", measured.Calls[1], true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			report := measured
+			report.Calls = []CallTiming{tc.call}
+			if got := report.ValidateSession(); got != tc.want {
+				t.Errorf("qualification = %t, want %t, call %+v", got, tc.want, tc.call)
+			}
+		})
+	}
 }

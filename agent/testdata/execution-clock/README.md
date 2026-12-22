@@ -55,6 +55,13 @@ The clock includes time while the CLI and output handling run
 concurrently. The observer collects terminal evidence independently of
 stdout and stderr draining.
 
+The observer sends authenticated child wait status before final extraction
+and deletion. The runner uses host receipt before cancellation or the
+deadline to establish that the CLI already exited. This decision is
+independent of clock qualification. The deadline and cancellation
+apply when that ordering is unproven. An app-server completion identifies
+the end of a conversation.
+
 The brackets use `CLOCK_REALTIME`, the same guest Unix clock used by
 rollout wall timestamps. The observer checks real-time readings against
 bracketed `CLOCK_MONOTONIC` progress and uses an absolute real-time
@@ -83,6 +90,13 @@ and partial session coverage. It measures the half-open outer interval
   can include time before exec and after termination became observable.
   It excludes queue, provisioning, view preparation, dispatch,
   teardown, gaps and post-exit collection or draining.
+- Reject an estimate with an established execution edge from the same
+  invocation outside the original enclosure. An edge can establish a
+  conflict on its own. An edge equal to either outer bound passes this
+  check. Duration-only evidence and malformed pairs cannot establish a
+  conflict. Report unknown session coverage with `call_outside_session`
+  and keep the observed brackets and calls. Exclude the invocation's
+  session and calls from the unit time breakdown.
 - A verified `direct` pair uses observed `exec_event` and
   `process_exit_event` sources and complete session coverage. Equal
   direct boundaries can represent a proven zero. The sbx implementation
@@ -135,9 +149,11 @@ app-server transcript. Frame authentication protects the timing channel
 from ordinary CLI stderr and replay. Provider observations remain
 best-effort measurements from the sandbox and CLI. Only allowlisted
 timestamps, durations, status and opaque correlation aliases leave
-the guest. The observer deletes its private directory on normal
-return, and hard sandbox removal discards it. Incremental timing
-already received survives interruption.
+the guest. The observer gives the final scan 250 ms and frame delivery
+one second. Unfinished delivery or extraction marks call coverage
+incomplete. The observer deletes its private directory before returning,
+and hard sandbox removal discards it. Incremental timing already received
+survives interruption.
 
 ## Shared exchange
 

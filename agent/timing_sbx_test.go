@@ -96,6 +96,117 @@ func TestTimingSbxInterruptedNativeKeepsLaunchAndCalls(t *testing.T) {
 	})
 }
 
+func TestTimingSbxCleanupPreservesCLIOutcome(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("the observer runs in a Linux guest")
+	}
+	// Hold private deletion after the child has exited. The marker controls
+	// when the caller cancels, independently of app-server completion.
+	observer := sbxObserver
+	t.Cleanup(func() { sbxObserver = observer })
+	sbxObserver = strings.Replace(observer, `if __name__ == "__main__":`, `
+if sys.argv[1] == "run":
+    if os.path.exists("hold-final-scan"):
+        scan = Rollout.scan
+        def delayed_scan(self, final):
+            if final:
+                time.sleep(6)
+            else:
+                scan(self, final)
+        Rollout.scan = delayed_scan
+
+    remove = shutil.rmtree
+    def delayed_remove(root):
+        with open("cleanup-started", "w"):
+            pass
+        until = time.monotonic() + 5
+        while not os.path.exists("cleanup-release") and time.monotonic() < until:
+            time.sleep(0.005)
+        remove(root)
+    shutil.rmtree = delayed_remove
+
+if __name__ == "__main__":`, 1)
+	for _, mode := range []string{"cleanup-timeout", "cleanup-cancel-failed", "overrun"} {
+		t.Run(mode, func(t *testing.T) {
+			runTimingSbxFixture(t, mode, "builder", true, func(report InvocationTiming, _, _ time.Time) {
+				observed := report.SessionEvidence.Observed
+				if mode == "overrun" {
+					if report.Outcome != TimingTimedOut || report.ValidateSession() {
+						t.Fatalf("live CLI at deadline: %+v", report)
+					}
+				} else {
+					want := TimingSucceeded
+					if mode == "cleanup-cancel-failed" {
+						want = TimingFailed
+					}
+					// Exit status must survive even if procfs cannot
+					// establish the native launch for timing.
+					if report.Outcome != want || observed != nil && observed.Launch.Valid() && !observed.Exit.Valid() {
+						t.Fatalf("exit before interruption: %+v", report)
+					}
+				}
+				assertSbxFixtureCalls(t, report)
+				if mode == "cleanup-timeout" && (!slices.Contains(report.ModelCoverage.Reasons, TimingIncompleteSource) ||
+					!slices.Contains(report.ToolCoverage.Reasons, TimingIncompleteSource)) {
+					t.Fatalf("abandoned final scan did not mark loss: %+v", report)
+				}
+			})
+		})
+	}
+}
+
+func TestTimingSbxContradictedEnclosureKeepsCalls(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("the observer runs in a Linux guest")
+	}
+	for _, mode := range []string{"late-inference", "early-tool-edge"} {
+		t.Run(mode, func(t *testing.T) {
+			runTimingSbxFixture(t, mode, "builder", true, func(report InvocationTiming, _, _ time.Time) {
+				e := report.SessionEvidence
+				if report.ValidateSession() || report.Session != (TimingInterval{}) ||
+					report.SessionCoverage.Level != TimingUnknown || e.Quality != TimingQualityUnknown ||
+					!slices.Contains(report.SessionCoverage.Reasons, TimingCallOutsideSession) {
+					t.Fatalf("contradicted session still qualifies: %+v", report)
+				}
+				if e.Observed == nil || !e.Observed.Launch.Valid() || !e.Observed.Exit.Valid() {
+					t.Fatalf("independent brackets lost: %+v", report)
+				}
+				claim := report
+				claim.SessionEvidence.Quality = TimingBounded
+				claim.SessionCoverage = TimingCoverage{Level: TimingPartial}
+				claim.Session = TimingInterval{StartedAt: e.Observed.Launch.StartedAt, EndedAt: e.Observed.Exit.EndedAt}
+				uncontested := claim
+				uncontested.Calls = nil
+				if !uncontested.ValidateSession() {
+					t.Fatalf("fixture did not produce a qualifying enclosure: %+v", uncontested)
+				}
+				wire, err := json.Marshal(claim)
+				var decoded InvocationTiming
+				if err != nil || json.Unmarshal(wire, &decoded) != nil || decoded.ValidateSession() {
+					t.Fatalf("received contradictory claim qualified: %s, %v", wire, err)
+				}
+				var model, native, outside bool
+				for _, call := range decoded.Calls {
+					model = model || call.Kind == TimingModel && call.Interval.Valid() &&
+						!call.Interval.EndedAt.After(claim.Session.EndedAt)
+					native = native || call.Kind == TimingNativeTool && call.Interval.Valid()
+					if mode == "late-inference" {
+						outside = outside || call.Kind == TimingModel && call.Interval.Valid() &&
+							call.Interval.EndedAt.After(claim.Session.EndedAt)
+					} else {
+						outside = outside || call.Kind == TimingNativeTool && call.Interval.EndedAt.IsZero() &&
+							call.Interval.StartedAt.Before(claim.Session.StartedAt) && validTimingTime(call.Interval.StartedAt)
+					}
+				}
+				if !model || !native || !outside || len(decoded.Calls) != 5 ||
+					report.ModelCoverage.Level != TimingPartial || report.ToolCoverage.Level != TimingPartial {
+					t.Fatalf("valid calls and independent coverage must survive: %+v", decoded)
+				}
+			})
+		})
+	}
+}
+
 func runTimingSbxFixture(t *testing.T, mode, role string, writable bool, check func(InvocationTiming, time.Time, time.Time)) {
 	t.Helper()
 	l := newSbxLayout(t)
@@ -107,6 +218,11 @@ func runTimingSbxFixture(t *testing.T, mode, role string, writable bool, check f
 		}
 	}
 	ready, release := filepath.Join(work, "ready"), filepath.Join(work, "release")
+	if mode == "cleanup-timeout" {
+		if err := os.WriteFile(filepath.Join(work, "hold-final-scan"), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
 	tools := []string{}
 	if writable {
 		tools = []string{"apply_patch", "shell", "update_plan"}
@@ -132,6 +248,21 @@ func runTimingSbxFixture(t *testing.T, mode, role string, writable bool, check f
 	t.Setenv(timingFixtureEnv, mode)
 	t.Setenv("TIMING_FIXTURE_DIR", work)
 	r := Runner{CodexBin: bin, SbxBin: fakeSbx(t)}
+	// Model disposal of guest-local storage when an actual interruption
+	// runs sbx rm. The fake otherwise only records that command.
+	if mode == "cancel" || mode == "overrun" {
+		script := string(mustReadTimingFixture(t, r.SbxBin))
+		script = strings.Replace(script, "\nrm)\n", `
+rm)
+  if [ -f "$TIMING_FIXTURE_DIR/raw-path" ]; then
+    raw="$(cat "$TIMING_FIXTURE_DIR/raw-path")"
+    case "$raw" in /tmp/.agentcore-codex-*) rm -rf -- "$raw" ;; esac
+  fi
+`, 1)
+		if err := os.WriteFile(r.SbxBin, []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
 	g := Grants{
 		Mounts: []Mount{{Path: l.work, Access: access}, {Path: l.session, Access: ReadOnly}},
 		Env:    []string{"TASK_SESSION_DIR", "HOST_TOKEN", "LC_CTYPE"}, VCS: writable,
@@ -152,7 +283,17 @@ func runTimingSbxFixture(t *testing.T, mode, role string, writable bool, check f
 		Profile: Profile{Name: role, Timeout: 15 * time.Second, MCP: map[string]MCPEntry{
 			"tools": {Type: "http", URL: fmt.Sprintf("http://host.docker.internal:%d/mcp", server.port), BearerTokenEnv: "HOST_TOKEN"},
 		}}, Env: map[string]string{"TASK_SESSION_DIR": l.session, "HOST_TOKEN": "fixture-mcp-secret", "LC_CTYPE": "C"},
-		OnTiming: func(report InvocationTiming) { reports = append(reports, report) },
+		OnTiming: func(report InvocationTiming) {
+			reports = append(reports, report)
+			if path, err := os.ReadFile(filepath.Join(work, "raw-path")); err == nil {
+				if _, err := os.Stat(string(path)); !os.IsNotExist(err) {
+					t.Errorf("rollout directory still present at callback: %v", err)
+				}
+			}
+		},
+	}
+	if mode == "cleanup-timeout" || mode == "overrun" {
+		req.Profile.Timeout = 4 * time.Second
 	}
 	ctx, cancel := context.WithCancelCause(t.Context())
 	defer cancel(nil)
@@ -168,9 +309,43 @@ func runTimingSbxFixture(t *testing.T, mode, role string, writable bool, check f
 			}
 		}()
 	}
+	if strings.HasPrefix(mode, "cleanup-") {
+		released := make(chan struct{})
+		defer func() {
+			cancel(nil)
+			<-released
+		}()
+		go func() {
+			defer close(released)
+			for ctx.Err() == nil {
+				if _, err := os.Stat(filepath.Join(work, "cleanup-started")); err == nil {
+					if mode == "cleanup-cancel-failed" {
+						cancel(cause)
+						time.Sleep(150 * time.Millisecond)
+					} else {
+						// The child ran for about two seconds. Hold cleanup
+						// beyond the four-second profile deadline.
+						time.Sleep(2500 * time.Millisecond)
+					}
+					if err := os.WriteFile(filepath.Join(work, "cleanup-release"), nil, 0o600); err != nil {
+						t.Error(err)
+					}
+					return
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
+		}()
+	}
 	started := time.Now()
 	result, err := s.Run(ctx, req)
 	returned := time.Now()
+	if mode == "cleanup-timeout" && returned.Sub(started) >= 8*time.Second {
+		t.Fatal("the runner waited for the abandoned final scan")
+	}
+	if mode == "overrun" && (returned.Sub(started) >= 9*time.Second ||
+		!bytes.Contains(mustReadTimingFixture(t, filepath.Join(l.session, TranscriptFile)), []byte("turn/completed"))) {
+		t.Fatal("the profile deadline did not stop a live CLI after RPC completion")
+	}
 	if mode == "cancel" {
 		if !errors.Is(err, cause) || result != nil {
 			t.Fatalf("cancelled run = %+v, %v", result, err)
@@ -179,14 +354,30 @@ func runTimingSbxFixture(t *testing.T, mode, role string, writable bool, check f
 			t.Fatalf("cancelled run wrote a result: %v", err)
 		}
 		mustReadTimingFixture(t, filepath.Join(filepath.Dir(r.SbxBin), "sbx-rm.txt"))
-		// The fake engine runs the guest in this container and only records
-		// removal. Clean up the fixture's private directory separately.
-		rawDir := string(mustReadTimingFixture(t, filepath.Join(work, "raw-path")))
-		if strings.HasPrefix(rawDir, "/tmp/.agentcore-codex-") {
-			t.Cleanup(func() { _ = os.RemoveAll(rawDir) })
+	} else {
+		if err != nil || result == nil {
+			t.Fatalf("run = %+v, %v, reports = %+v", result, err, reports)
 		}
-	} else if err != nil || result == nil || result.IsError != (mode == "short") {
-		t.Fatalf("run = %+v, %v, reports = %+v", result, err, reports)
+		var stored Result
+		if err := json.Unmarshal(mustReadTimingFixture(t, filepath.Join(l.session, ResultFile)), &stored); err != nil {
+			t.Fatal(err)
+		}
+		for _, got := range []*Result{result, &stored} {
+			switch mode {
+			case "overrun":
+				if !got.TimedOut || !got.IsError || got.ExitCode != -1 || got.ErrorSubtype != "timeout" {
+					t.Fatalf("live CLI escaped its deadline: %+v", got)
+				}
+			case "cleanup-cancel-failed":
+				if got.TimedOut || !got.IsError || got.ExitCode != 23 || got.ErrorSubtype != "exit_23" {
+					t.Fatalf("cleanup hid failed CLI status: %+v", got)
+				}
+			default:
+				if got.TimedOut || got.IsError != (mode == "short") {
+					t.Fatalf("run = %+v, reports = %+v", got, reports)
+				}
+			}
+		}
 	}
 	if len(reports) != 1 {
 		t.Fatalf("expected one callback: %+v", reports)
@@ -271,7 +462,7 @@ func runTimingFakeCodex(mode string) int {
 	go func() {
 		for count := 0; count < 500; count++ {
 			if _, err := os.Stat(filepath.Join(work, "ready")); err == nil {
-				err := writeTimingFakeRollout(work)
+				err := writeTimingFakeRollout(work, mode)
 				if mode == "cancel" && err == nil {
 					written <- os.WriteFile(filepath.Join(work, "trace-complete"), nil, 0o600)
 					return
@@ -292,6 +483,14 @@ func runTimingFakeCodex(mode string) int {
 		return 3
 	}
 	fmt.Fprint(os.Stderr, timingFakeStderr)
+	if mode == "cleanup-cancel-failed" {
+		return 23
+	}
+	if mode == "overrun" {
+		// The RPC has finished and stdin is closed, but the CLI is alive.
+		time.Sleep(30 * time.Second)
+		return 3
+	}
 	if mode == "normal" {
 		// A descendant keeps output open after the CLI exits.
 		drain := exec.Command("/bin/sh", "-c", "sleep .25")
@@ -312,7 +511,7 @@ func runTimingFakeCodex(mode string) int {
 	return code
 }
 
-func writeTimingFakeRollout(work string) error {
+func writeTimingFakeRollout(work, mode string) error {
 	root := os.Getenv("CODEX_ROLLOUT_TRACE_ROOT")
 	if root == "" {
 		return fmt.Errorf("fixture missing private rollout storage")
@@ -344,8 +543,8 @@ func writeTimingFakeRollout(work string) error {
 			"thread_id": "fixture-thread", "codex_turn_id": "fixture-turn", "payload": p,
 		})
 	}
-	runtimeEvent := func(at int64, ordinal int, kind string, p map[string]any) error {
-		p["call_id"] = "native"
+	runtimeEvent := func(call string, at int64, ordinal int, kind string, p map[string]any) error {
+		p["call_id"] = call
 		p["ignored"] = "PRIVATE-DIAGNOSTIC"
 		raw, err := json.Marshal(p)
 		if err != nil {
@@ -355,7 +554,7 @@ func writeTimingFakeRollout(work string) error {
 		if err := os.WriteFile(filepath.Join(dir, name), raw, 0o600); err != nil {
 			return err
 		}
-		event(at, kind, map[string]any{"tool_call_id": "native", "status": "completed", "runtime_payload": map[string]any{
+		event(at, kind, map[string]any{"tool_call_id": call, "status": "completed", "runtime_payload": map[string]any{
 			"raw_payload_id": fmt.Sprintf("raw_payload:%d", ordinal), "path": name, "kind": map[string]any{"type": "tool_runtime_event"},
 		}})
 		return nil
@@ -369,16 +568,27 @@ func writeTimingFakeRollout(work string) error {
 	event(nativeStart, "inference_completed", map[string]any{"inference_call_id": "observed"})
 	event(nativeStart, "inference_started", map[string]any{"inference_call_id": "reversed"})
 	event(modelStart, "inference_completed", map[string]any{"inference_call_id": "reversed"})
-	if err := runtimeEvent(nativeStart, 1, "tool_call_runtime_started", map[string]any{
+	if err := runtimeEvent("native", nativeStart, 1, "tool_call_runtime_started", map[string]any{
 		"source": "unified_exec_startup", "process_id": "opaque", "started_at_ms": nativeStart,
 	}); err != nil {
 		return err
 	}
 	time.Sleep(14 * time.Millisecond)
-	if err := runtimeEvent(time.Now().UnixMilli(), 2, "tool_call_runtime_ended", map[string]any{
+	if err := runtimeEvent("native", time.Now().UnixMilli(), 2, "tool_call_runtime_ended", map[string]any{
 		"source": "unified_exec_startup", "duration": map[string]any{"secs": 0, "nanos": 14000000},
 	}); err != nil {
 		return err
+	}
+	if mode == "late-inference" {
+		event(modelStart, "inference_started", map[string]any{"inference_call_id": "late"})
+		event(modelStart+60000, "inference_completed", map[string]any{"inference_call_id": "late"})
+	}
+	if mode == "early-tool-edge" {
+		if err := runtimeEvent("early", nativeStart, 3, "tool_call_runtime_started", map[string]any{
+			"source": "unified_exec_startup", "process_id": "opaque", "started_at_ms": modelStart - 60000,
+		}); err != nil {
+			return err
+		}
 	}
 	event(time.Now().UnixMilli(), "tool_call_started", map[string]any{"tool_call_id": "mcp", "kind": map[string]any{"type": "mcp"}})
 	event(time.Now().UnixMilli(), "mcp_tool_call_correlation_assigned", map[string]any{"tool_call_id": "mcp", "mcp_call_id": timingBridgeID})

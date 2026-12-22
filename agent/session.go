@@ -479,6 +479,13 @@ func (r *Runner) runTurn(ctx context.Context, req Request, kind turnKind) (resul
 	runCtx, cancel := context.WithTimeout(capCtx, timeout)
 	defer cancel()
 
+	var guest *sbxTiming
+	if r.timing != nil {
+		guest = r.timing.guest
+		if guest != nil {
+			guest.runCtx = runCtx
+		}
+	}
 	cmd := exec.CommandContext(runCtx, bin, args...)
 	cmd.Dir = req.workDir()
 	paths.ctx = runCtx
@@ -519,13 +526,19 @@ func (r *Runner) runTurn(ctx context.Context, req Request, kind turnKind) (resul
 	cmd.Env = env
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Cancel = func() error {
+		if terminal := guest.terminalStatus(); terminal != nil && terminal.interruption == nil {
+			// The CLI has exited. Allow bounded timing finalization to
+			// finish without an interruption error from os/exec.
+			return os.ErrProcessDone
+		}
 		if stop != nil {
 			close(stop)
 			select {
 			case <-done:
-				// consumeStdin returned: its turn ended, gracefully or
-				// not, and there is nothing left to kill for.
-				return nil
+				if guest == nil {
+					return nil
+				}
+				// RPC completion can leave the observed CLI running.
 			case <-time.After(cmd.WaitDelay):
 				// No turn/completed within the runner's own WaitDelay: the
 				// kill below follows exactly as it would have immediately.
@@ -551,9 +564,9 @@ func (r *Runner) runTurn(ctx context.Context, req Request, kind turnKind) (resul
 
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
-	if r.timing != nil && r.timing.guest != nil {
-		r.timing.guest.stderr = &stderr
-		cmd.Stderr = r.timing.guest
+	if guest != nil {
+		guest.stderr = &stderr
+		cmd.Stderr = guest
 	}
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
@@ -602,8 +615,8 @@ func (r *Runner) runTurn(ctx context.Context, req Request, kind turnKind) (resul
 	var limit *RateLimit
 	var scanErr error
 	if hasStdin {
-		if r.timing != nil && r.timing.guest != nil {
-			scanErr = r.timing.guest.authenticate(stdinPipe)
+		if guest != nil {
+			scanErr = guest.authenticate(stdinPipe)
 			if scanErr != nil {
 				_ = stdinPipe.Close()
 			}
@@ -621,8 +634,8 @@ func (r *Runner) runTurn(ctx context.Context, req Request, kind turnKind) (resul
 		final, limit, scanErr = be.impl.consume(r, stdout, transcript, cost, usage)
 	}
 	waitErr := cmd.Wait()
-	if r.timing != nil && r.timing.guest != nil {
-		r.timing.guest.flush()
+	if guest != nil {
+		guest.flush()
 	}
 	res.Duration = time.Since(started)
 	if cs := kind.completion; cs != nil {
@@ -659,38 +672,55 @@ func (r *Runner) runTurn(ctx context.Context, req Request, kind turnKind) (resul
 		res.NumTurns = CountTurns(transcriptPath)
 	}
 	var exitErr *exec.ExitError
+	interrupted := runCtx.Err()
+	terminal := guest.terminalStatus()
+	var cliFailed bool
+	if terminal != nil {
+		interrupted = terminal.interruption
+		if interrupted == nil {
+			waitErr = nil
+			cliFailed = terminal.code != 0
+		}
+	}
 	// A turn the runner stopped for its cost is not the caller's to have
 	// stopped: it ended, and is reported below with the cost it reached.
 	stoppedForCost := errors.Is(context.Cause(capCtx), errCostCap)
 	switch {
-	case runCtx.Err() == context.DeadlineExceeded:
+	case interrupted == context.DeadlineExceeded:
 		res.TimedOut = true
 		res.IsError = true
 		res.ExitCode = -1
 		res.ErrorSubtype = "timeout"
-	case runCtx.Err() == context.Canceled && (waitErr != nil || be.Name == AgentDagger) && !stoppedForCost:
+	case interrupted == context.Canceled && (waitErr != nil || terminal != nil || be.Name == AgentDagger) && !stoppedForCost:
 		// The caller cancelled the session — a hard stop, or an
 		// interrupt around a run outside the loop — and the process group
 		// was killed before it finished. No result file is written: its
 		// absence is what says a session never finished, and is what lets
 		// CheckInterrupted report the directory as interrupted so the next
-		// run resumes the work through the ordinary crash-recovery path. A
-		// process that had already exited cleanly (waitErr nil) finished
-		// its work whatever the context says, and is reported as usual.
+		// run resumes the work through the ordinary crash-recovery path.
 		r.Logger.Warn("session stopped", "session", req.Name, "role", req.Profile.Name)
 		if r.timing != nil {
 			r.timing.report.Outcome = TimingCancelled
 		}
 		return nil, fmt.Errorf("session stopped: %w", context.Cause(runCtx))
-	case errors.As(waitErr, &exitErr):
-		res.ExitCode = exitErr.ExitCode()
+	case cliFailed, errors.As(waitErr, &exitErr):
+		var sig syscall.Signal
+		if cliFailed {
+			res.ExitCode = terminal.code
+			if terminal.code < 0 {
+				sig = syscall.Signal(-terminal.code)
+				res.ExitCode = -1
+			}
+		} else {
+			res.ExitCode = exitErr.ExitCode()
+			sig, _ = terminatingSignal(exitErr.ProcessState)
+		}
 		res.IsError = true
-		sig, signalled := terminatingSignal(exitErr.ProcessState)
-		if signalled {
+		if sig != 0 {
 			res.Signal = int(sig)
 		}
 		if res.ErrorSubtype == "" {
-			if signalled {
+			if sig != 0 {
 				res.ErrorSubtype = "signal_" + signalName(sig)
 			} else {
 				res.ErrorSubtype = "exit_" + strconv.Itoa(res.ExitCode)
