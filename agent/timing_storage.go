@@ -47,13 +47,8 @@ func (t *invocationTiming) startDirect(cmd *exec.Cmd) error {
 	if err := cmd.Start(); err != nil {
 		return err
 	}
-	t.observeDirect(cmd, launch)
-	return nil
-}
-
-func (t *invocationTiming) observeDirect(cmd *exec.Cmd, launch time.Time) {
 	t.report.Session.StartedAt = launch
-	t.exit = observeProcessExit(cmd.Process.Pid)
+	return nil
 }
 
 func timingShellArgs(id, storage, bin string, args []string) []string {
@@ -81,15 +76,13 @@ exec "$@"
 `
 
 // The close-on-exec pipe distinguishes a failed exec from a CLI that exits
-// without printing anything. The supervisor waits while the client drains
-// output, so callbacks and descendant I/O do not determine the exit stamp.
+// without printing anything. Waiting for the child supplies its status only.
 const timingSupervisor = `
 import errno
 import os
 import signal
 import subprocess
 import sys
-import threading
 import time
 
 clock, cli = sys.argv[1], sys.argv[2:]
@@ -113,17 +106,8 @@ except OSError as error:
     print(f"{cli[0]}: {error.strerror}", file=sys.stderr)
     sys.exit(127 if error.errno == errno.ENOENT else 126)
 
-# Observe exit even if the sandbox client is slow to drain stderr.
-writer = threading.Thread(target=stamp, args=("start", started))
-try:
-    writer.start()
-except RuntimeError:
-    writer = None
+stamp("start", started)
 status = child.wait()
-ended = time.time_ns() // 1_000_000
-if writer is not None:
-    writer.join()
-stamp("end", ended)
 if status < 0:
     sig = -status
     if sig not in (signal.SIGKILL, signal.SIGSTOP):
@@ -164,8 +148,6 @@ func (t *invocationTiming) observeMarker(record string) bool {
 	switch {
 	case label == "start" && !at.IsZero():
 		t.report.Session.StartedAt = at
-	case label == "end" && !at.IsZero():
-		t.report.Session.EndedAt = at
 	case label == "failed" && ms == 0:
 		t.execFailed = true
 	default:

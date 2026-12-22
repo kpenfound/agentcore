@@ -341,7 +341,7 @@ func (c *codexConversation) await(id int, method string) (json.RawMessage, error
 		if json.Unmarshal(line, &l) != nil {
 			continue
 		}
-		c.timing.notification(l)
+		c.timing.notification(l, method == "turn/start")
 		switch {
 		case l.hasID() && l.Method != "":
 			if err := c.answer(l); err != nil {
@@ -427,7 +427,7 @@ func (c *codexConversation) awaitTurnCompleted(stop <-chan struct{}) error {
 			if json.Unmarshal(line, &l) != nil {
 				continue
 			}
-			c.timing.notification(l)
+			c.timing.notification(l, false)
 			if l.hasID() && l.Method != "" {
 				if err := c.answer(l); err != nil {
 					return codexAppServerEnded("turn/completed")
@@ -839,6 +839,7 @@ func (c *codexConversation) run(turn codexRPCTurn, stop <-chan struct{}) (*codex
 	c.threadID = started.Thread.ID
 	if c.timing != nil {
 		c.timing.scope.thread = c.threadID
+		c.timing.recordHistory(result)
 	}
 	if len(turn.TokenPrices) > 0 {
 		var model string
@@ -855,6 +856,7 @@ func (c *codexConversation) run(turn codexRPCTurn, stop <-chan struct{}) (*codex
 		"input":    []codexRPCInputItem{{Type: "text", Text: turn.Prompt}},
 	})
 	if err != nil {
+		c.timing.resolveTurn("")
 		return nil, err
 	}
 	var startedTurn struct {
@@ -864,10 +866,8 @@ func (c *codexConversation) run(turn codexRPCTurn, stop <-chan struct{}) (*codex
 	}
 	if json.Unmarshal(result, &startedTurn) == nil {
 		c.turnID = startedTurn.Turn.ID
-		if c.timing != nil {
-			c.timing.scope.turn = c.turnID
-		}
 	}
+	c.timing.resolveTurn(c.turnID)
 	c.startTokenTurn()
 
 	if err := c.awaitTurnCompleted(stop); err != nil {

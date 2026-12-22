@@ -622,9 +622,6 @@ func (r *Runner) runTurn(ctx context.Context, req Request, kind turnKind) (resul
 	waitErr := cmd.Wait()
 	res.Duration = time.Since(started)
 	if r.timing != nil {
-		if r.timing.exit != nil {
-			r.timing.report.Session.EndedAt = <-r.timing.exit
-		}
 		stderr = *bytes.NewBuffer(r.timing.readClock(stderr.Bytes()))
 	}
 	if cs := kind.completion; cs != nil {
@@ -680,6 +677,9 @@ func (r *Runner) runTurn(ctx context.Context, req Request, kind turnKind) (resul
 		// process that had already exited cleanly (waitErr nil) finished
 		// its work whatever the context says, and is reported as usual.
 		r.Logger.Warn("session stopped", "session", req.Name, "role", req.Profile.Name)
+		if r.timing != nil {
+			r.timing.report.Outcome = TimingCancelled
+		}
 		return nil, fmt.Errorf("session stopped: %w", context.Cause(runCtx))
 	case errors.As(waitErr, &exitErr):
 		res.ExitCode = exitErr.ExitCode()

@@ -37,15 +37,46 @@ type codexItemTiming struct {
 }
 
 type codexTiming struct {
-	scope      codexScope
-	items      map[codexItemKey]codexItemTiming
-	closed     bool
-	incomplete bool
-	rollout    *codexRollout
+	scope         codexScope
+	history       map[string]bool
+	announcedTurn string
+	ambiguousTurn bool
+	items         map[codexItemKey]codexItemTiming
+	closed        bool
+	incomplete    bool
+	rollout       *codexRollout
 }
 
-func (t *codexTiming) notification(l codexRPCLine) {
-	if t == nil || l.hasID() {
+func (t *codexTiming) recordHistory(result json.RawMessage) {
+	var p struct {
+		Thread struct {
+			Turns []struct {
+				ID string `json:"id"`
+			} `json:"turns"`
+		} `json:"thread"`
+	}
+	if json.Unmarshal(result, &p) == nil && len(p.Thread.Turns) != 0 {
+		t.history = make(map[string]bool, len(p.Thread.Turns))
+		for _, turn := range p.Thread.Turns {
+			t.history[turn.ID] = true
+		}
+	}
+}
+
+func (t *codexTiming) resolveTurn(reply string) {
+	if t == nil {
+		return
+	}
+	if reply == "" {
+		reply = t.announcedTurn
+	}
+	if !t.history[reply] {
+		t.scope.turn = reply
+	}
+}
+
+func (t *codexTiming) notification(l codexRPCLine, starting bool) {
+	if t == nil || l.hasID() || t.scope.thread == "" {
 		return
 	}
 	switch l.Method {
@@ -62,6 +93,9 @@ func (t *codexTiming) notification(l codexRPCLine) {
 		}
 		if json.Unmarshal(l.Params, &p) != nil || p.Item.ID == "" || p.Thread == "" || p.Turn == "" {
 			t.incomplete = true
+			return
+		}
+		if p.Thread == t.scope.thread && t.history[p.Turn] {
 			return
 		}
 		item := codexItemTiming{kind: TimingNativeTool, outcome: codexTimingOutcome(p.Item.Status), duration: durationMS(p.Item.Duration)}
@@ -88,15 +122,27 @@ func (t *codexTiming) notification(l codexRPCLine) {
 		} else if !exists || item.refused || !previous.refused && !previous.hasDuration() && l.Method == "item/completed" {
 			t.items[key] = item
 		}
-	case "turn/completed":
+	case "turn/started", "turn/completed":
 		var p struct {
 			Thread string `json:"threadId"`
 			Turn   struct {
-				ID string `json:"id"`
+				ID     string `json:"id"`
+				Status string `json:"status"`
 			} `json:"turn"`
 		}
-		if json.Unmarshal(l.Params, &p) == nil && t.scope.thread == p.Thread && t.scope.turn == p.Turn.ID && p.Turn.ID != "" {
+		if json.Unmarshal(l.Params, &p) != nil || t.scope.thread != p.Thread || p.Turn.ID == "" || t.history[p.Turn.ID] {
+			return
+		}
+		if l.Method == "turn/completed" && t.scope.turn == p.Turn.ID {
 			t.closed = true
+		}
+		if l.Method == "turn/started" && starting && p.Turn.Status == "inProgress" && !t.ambiguousTurn {
+			if t.announcedTurn != "" && t.announcedTurn != p.Turn.ID {
+				t.ambiguousTurn = true
+				t.announcedTurn = ""
+			} else {
+				t.announcedTurn = p.Turn.ID
+			}
 		}
 	}
 }
@@ -192,7 +238,7 @@ func (t *codexTiming) readRollout(storage *timingStorage, version string) {
 		rollout := readCodexRollout(input)
 		_ = f.Close()
 		budget = input.N
-		if rollout.root != "" && (t.scope.thread == "" || t.scope.thread == rollout.root) {
+		if rollout.root != "" && t.scope.thread == rollout.root {
 			if t.rollout != nil {
 				t.incomplete = true
 			} else {
@@ -428,15 +474,20 @@ func (r *codexRollout) collect(t *codexTiming, inv *invocationTiming, allowed ma
 	root := codexScope{r.root, t.scope.turn}
 	if root.turn == "" {
 		for _, event := range r.events {
-			if s := event.scope(); s.thread == root.thread && s.turn != "" {
-				root = s
-				break
+			s := event.scope()
+			if event.Payload.Type != "codex_turn_started" || s.thread != root.thread || s.turn == "" || t.history[s.turn] {
+				continue
 			}
+			if root.turn != "" && root.turn != s.turn {
+				return []TimingReason{TimingIncompleteSource}, []TimingReason{TimingIncompleteSource}
+			}
+			root = s
 		}
 	}
-	if root.turn != "" {
-		allowed[root] = true
+	if root.turn == "" {
+		return []TimingReason{TimingIncompleteSource}, []TimingReason{TimingIncompleteSource}
 	}
+	allowed[root] = true
 	var firstRoot, nextRoot uint64
 	for _, event := range r.events {
 		s := event.scope()
@@ -450,10 +501,15 @@ func (r *codexRollout) collect(t *codexTiming, inv *invocationTiming, allowed ma
 	}
 	// Spawned children share the fresh bundle's writer. Only scopes within
 	// the current root turn and before any subsequent root turn are eligible.
+	prior := make(map[codexScope]bool)
 	for _, event := range r.events {
 		s := event.scope()
-		if s.thread != "" && s.thread != r.root && s.turn != "" && firstRoot != 0 && event.Seq >= firstRoot &&
-			(nextRoot == 0 || event.Seq < nextRoot) {
+		if s.thread == "" || s.thread == root.thread || s.turn == "" || firstRoot == 0 {
+			continue
+		}
+		if event.Seq < firstRoot {
+			prior[s] = true
+		} else if !prior[s] && (nextRoot == 0 || event.Seq < nextRoot) {
 			allowed[s] = true
 		}
 	}
@@ -468,6 +524,9 @@ func (r *codexRollout) collect(t *codexTiming, inv *invocationTiming, allowed ma
 	for _, event := range r.events {
 		p := event.Payload
 		s := event.scope()
+		if s.thread != root.thread && nextRoot != 0 && event.Seq >= nextRoot {
+			continue
+		}
 		if p.Type == "mcp_tool_call_correlation_assigned" && p.Tool != "" && p.MCP != "" {
 			// These records carry no thread/turn context in either schema.
 			correlations[p.Tool] = append(correlations[p.Tool], p.MCP)

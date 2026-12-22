@@ -132,7 +132,7 @@ func (l landlockConfiner) startTimed(cmd *exec.Cmd, c Confinement, timing *invoc
 	}()
 	err = <-started
 	if err == nil && timing != nil {
-		timing.observeDirect(cmd, launch)
+		timing.report.Session.StartedAt = launch
 	}
 	return err
 }

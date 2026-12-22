@@ -92,16 +92,21 @@ result, err := runner.Run(ctx, req)
 
 Session and call intervals use half-open UTC boundaries
 `[StartedAt, EndedAt)`. A zero timestamp means the boundary is unknown.
-The runner observes direct host and Landlock launches at process start
-and uses Linux pidfds or macOS process notifications to observe exit.
-Seatbelt and sbx use a supervisor on the execution machine. It records
-start after the CLI's exec succeeds and observes exit independently of
-stream processing. It needs `/bin/sh` and `/usr/bin/python3` within the
-existing grants. If the supervisor is unavailable, timing can report
-unknown boundaries. Forced sandbox removal can leave only a launch
-timestamp. An unconfirmed wrapper launch contributes no session interval.
-The runner's `Result.StartedAt` and `Result.Duration` measure its broader
-lifecycle.
+For direct host and Landlock launches, the runner records its launch clock
+when process start succeeds. Seatbelt and sbx use a supervisor that records
+the launch on the execution machine after confirming exec succeeded. It
+requires `/bin/sh` and `/usr/bin/python3` within the existing grants.
+In sbx, a short probe checks that the guest can execute the optional shell.
+If the probe fails or cannot confirm readiness, the runner uses the ordinary
+task command. When the supervisor is unavailable or its launch record is
+lost, the launch boundary stays unknown.
+
+These placements leave the exit boundary unknown. Process notifications
+and waits confirm exit, and their delivery can follow exit by an arbitrary
+delay. Reports retain established launch timestamps and independent call
+observations. The runner's `Result.StartedAt` and `Result.Duration` measure
+its broader lifecycle. Timing outcomes follow the runner's decision,
+including cancellation with a caller-supplied cause.
 
 Read `SessionCoverage`, `ModelCoverage` and `ToolCoverage` separately.
 `complete` session coverage requires both boundaries on the execution clock.
@@ -155,8 +160,10 @@ data. This adds disk and I/O costs proportional to the CLI's diagnostic
 output. The runner reads bounded timing metadata from the event log and
 referenced runtime records, preserves the app-server transcript format
 and removes the private directory before the callback, including on
-failure or cancellation. App-server durations can still be available
-without rollout storage. [Codex 0.136.0 rollout format](https://github.com/openai/codex/tree/rust-v0.136.0/codex-rs/rollout-trace) · [Codex 0.162.1 rollout format](https://github.com/openai/codex/tree/rust-v0.162.1/codex-rs/rollout-trace) · [Item completion schema](https://github.com/openai/codex/blob/rust-v0.162.1/codex-rs/app-server-protocol/schema/json/v2/ItemCompletedNotification.json)
+failure or cancellation. Without rollout storage, verified app-server
+durations can still survive an interrupted start when a matching
+`turn/started` notification identifies the active turn before the reply
+is lost. [Codex 0.136.0 rollout format](https://github.com/openai/codex/tree/rust-v0.136.0/codex-rs/rollout-trace) · [Codex 0.162.1 rollout format](https://github.com/openai/codex/tree/rust-v0.162.1/codex-rs/rollout-trace) · [Item completion schema](https://github.com/openai/codex/blob/rust-v0.162.1/codex-rs/app-server-protocol/schema/json/v2/ItemCompletedNotification.json)
 
 On each local or fleet worker, run the configured executable with
 `--version` in the placement used by the turn. Enable the callback

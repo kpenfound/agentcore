@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -374,14 +375,24 @@ func (s *sandbox) workspaces() ([]string, error) {
 // client's environment, clientEnv), the working directory, then the
 // sandbox and the command, behind a shell that puts the stand-ins for the
 // denied executables first on PATH when the turn has any.
-func (s *sandbox) command(_ context.Context, bin string, args []string) (string, []string, error) {
+func (s *sandbox) command(ctx context.Context, bin string, args []string) (string, []string, error) {
 	if s.timing != nil {
-		var rollout string
-		if s.timing.storage != nil {
-			rollout = s.timing.storage.path
+		probeCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		defer cancel()
+		const shell = "/bin/sh"
+		id := s.timing.report.ID
+		output, err := s.runProbe(probeCtx, shell, []string{"-c", `printf '%s' "$1"`, "agentcore-timing-probe", id}, nil,
+			func(_ io.Writer, stdout io.Reader) ([]byte, error) {
+				return io.ReadAll(io.LimitReader(stdout, int64(len(id)+1)))
+			})
+		if err == nil && string(output) == id {
+			var rollout string
+			if s.timing.storage != nil {
+				rollout = s.timing.storage.path
+			}
+			args = timingShellArgs(id, rollout, bin, args)
+			bin = shell
 		}
-		args = timingShellArgs(s.timing.report.ID, rollout, bin, args)
-		bin = "/bin/sh"
 	}
 	return s.execCommand(bin, args, true)
 }

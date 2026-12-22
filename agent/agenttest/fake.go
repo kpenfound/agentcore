@@ -153,6 +153,7 @@ exec sleep 60
 // call but `exec`, `version` and `ls` also appends
 // its first two arguments to sbx-calls.txt beside the script, in the order
 // they ran.
+// A file named reject-exec-shell makes a guest command of /bin/sh fail.
 //
 // `rm` and `policy` beside `policy rm` always succeed unless their marker
 // file is there: the fake does not check that a name passed to `rm` or a
@@ -164,6 +165,13 @@ func Sbx(t *testing.T, sessionVariable string) string {
 	script := `#!/bin/sh
 set -e
 here="$(dirname "$0")"
+guest_exec() {
+  if [ "$1" = /bin/sh ] && [ -f "$here/reject-exec-shell" ]; then
+    echo "guest cannot execute /bin/sh" >&2
+    exit 127
+  fi
+  exec "$@"
+}
 case "$1" in
 create|policy|rm) echo "$1 $2" >> "$here/sbx-calls.txt" ;;
 esac
@@ -270,7 +278,7 @@ exec)
       *) shift; break ;;
       esac
     done
-    exec "$@"
+    guest_exec "$@"
   fi
   if [ "$3" = dagger ] && [ "$4" = version ]; then
     echo "$*" >> "$here/sbx-dagger-probe.txt"
@@ -305,7 +313,7 @@ exec)
     *) shift; break ;;
     esac
   done
-  exec "$@"
+  guest_exec "$@"
   ;;
 esac
 echo "sbx: unknown command $1" >&2

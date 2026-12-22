@@ -2,7 +2,6 @@ package agent
 
 import (
 	"context"
-	"errors"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -109,7 +108,6 @@ type invocationTiming struct {
 	report     InvocationTiming
 	dispatched bool
 	execFailed bool
-	exit       <-chan time.Time
 	storage    *timingStorage
 	claude     *claudeTiming
 	codex      *codexTiming
@@ -207,17 +205,17 @@ func (t *invocationTiming) finish(callback func(InvocationTiming), result *Resul
 	if !t.dispatched || t.execFailed {
 		return
 	}
-	switch {
-	case errors.Is(runErr, context.Canceled):
-		t.report.Outcome = TimingCancelled
-	case result != nil && result.TimedOut:
-		t.report.Outcome = TimingTimedOut
-	case result != nil && result.CostCapped:
-		t.report.Outcome = TimingCostCapped
-	case runErr != nil || result == nil || result.IsError:
-		t.report.Outcome = TimingFailed
-	default:
-		t.report.Outcome = TimingSucceeded
+	if t.report.Outcome == "" {
+		switch {
+		case result != nil && result.TimedOut:
+			t.report.Outcome = TimingTimedOut
+		case result != nil && result.CostCapped:
+			t.report.Outcome = TimingCostCapped
+		case runErr != nil || result == nil || result.IsError:
+			t.report.Outcome = TimingFailed
+		default:
+			t.report.Outcome = TimingSucceeded
+		}
 	}
 
 	t.report.SessionCoverage = TimingCoverage{Level: TimingComplete}

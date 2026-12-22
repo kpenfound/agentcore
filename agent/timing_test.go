@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -45,7 +46,7 @@ echo '{"type":"result","subtype":"success","session_id":"same"}'
 	var ids []string
 	for report := range reports {
 		ids = append(ids, report.ID)
-		assertTimingSession(t, report, AgentClaude, TimingHost, "2.1.321", TimingSucceeded)
+		assertTimingSession(t, report, AgentClaude, TimingHost, "2.1.321", TimingSucceeded, true, false)
 		if report.ModelCoverage.Level != TimingUnknown || report.ToolCoverage.Level != TimingUnknown {
 			t.Errorf("silent configured exporter yielded coverage: %+v", report)
 		}
@@ -68,12 +69,23 @@ echo '{"type":"result","subtype":"success","session_id":"same"}'
 	}
 }
 
-func assertTimingSession(t *testing.T, r InvocationTiming, backend string, place TimingPlacement, version string, outcome TimingOutcome) {
+func assertTimingSession(t *testing.T, r InvocationTiming, backend string, place TimingPlacement, version string, outcome TimingOutcome, wantStart, wantEnd bool) {
 	t.Helper()
-	if r.ID == "" || r.Backend != backend || r.Placement != place || r.Version != version || r.Outcome != outcome ||
-		r.SessionCoverage.Level != TimingComplete || !r.Session.established() ||
-		r.Session.StartedAt.Location() != time.UTC || r.Session.EndedAt.Location() != time.UTC {
+	if r.ID == "" || r.Backend != backend || r.Placement != place || r.Version != version || r.Outcome != outcome {
 		t.Errorf("unexpected session timing: %+v", r)
+	}
+	if got := r.Session.StartedAt; !got.IsZero() != wantStart || wantStart && got.Location() != time.UTC {
+		t.Errorf("session start = %v, want observed UTC boundary: %t", got, wantStart)
+	}
+	if got := r.Session.EndedAt; !got.IsZero() != wantEnd || wantEnd && got.Location() != time.UTC {
+		t.Errorf("session end = %v, want observed UTC boundary: %t", got, wantEnd)
+	}
+	if wantStart && wantEnd {
+		if r.SessionCoverage.Level != TimingComplete || !r.Session.established() {
+			t.Errorf("complete session: %+v", r)
+		}
+	} else if r.SessionCoverage.Level != TimingUnknown || !slices.Contains(r.SessionCoverage.Reasons, TimingMissingBoundary) {
+		t.Errorf("session coverage with a missing boundary: %+v", r.SessionCoverage)
 	}
 }
 
@@ -94,7 +106,7 @@ echo '{"type":"result","subtype":"success"}'
 	calls := 0
 	req.OnTiming = func(report InvocationTiming) {
 		calls++
-		assertTimingSession(t, report, AgentClaude, TimingConfinedHost, "2.1.321", TimingSucceeded)
+		assertTimingSession(t, report, AgentClaude, TimingConfinedHost, "2.1.321", TimingSucceeded, true, false)
 	}
 	if res, err := session.Run(t.Context(), req); err != nil || res.IsError || calls != 1 {
 		t.Fatalf("run: %+v, %v, reports %d", res, err, calls)
@@ -129,7 +141,7 @@ if [ "$1" = --version ]; then echo '2.1.321 (Claude Code)'; exit; fi
 			if tc.outcome == TimingCostCapped && (!res.CostKnown || res.CostUSD != 0.02) {
 				t.Errorf("cost at cap: %+v", res)
 			}
-			assertTimingSession(t, report, AgentClaude, TimingHost, "2.1.321", tc.outcome)
+			assertTimingSession(t, report, AgentClaude, TimingHost, "2.1.321", tc.outcome, true, false)
 		})
 	}
 }
@@ -157,10 +169,59 @@ echo '{"type":"result","subtype":"success"}'
 	if err != nil || res == nil || res.IsError {
 		t.Fatalf("run: %+v, %v", res, err)
 	}
-	assertTimingSession(t, report, AgentClaude, TimingSbx, "2.1.320", TimingSucceeded)
+	assertTimingSession(t, report, AgentClaude, TimingSbx, "2.1.320", TimingSucceeded, true, false)
 	raw, err := os.ReadFile(filepath.Join(dir, "stderr.log"))
 	if err != nil || string(raw) != "agent stderr without a newline" {
 		t.Errorf("stderr = %q, %v", raw, err)
+	}
+}
+
+func TestTimingSandboxRunsTheOrdinaryTaskWhenTheGuestRejectsTheTimingShell(t *testing.T) {
+	bin := agenttest.Script(t, "claude", `
+if [ "$1" = --version ]; then echo '2.1.353 (Claude Code)'; exit; fi
+echo launch >> "$TASK_SESSION_DIR/launches"
+IFS= read -r prompt
+[ "$prompt" = "task input" ]
+[ "$TASK_VALUE" = "granted value" ]
+printf 'task stderr' >&2
+echo '{"type":"result","subtype":"success","result":"task output","total_cost_usd":0.02}'
+`)
+	for _, mode := range []string{"ordinary", "timed"} {
+		t.Run(mode, func(t *testing.T) {
+			dir := realTempDir(t)
+			r := Runner{ClaudeBin: bin, SbxBin: fakeSbx(t)}
+			sbxDir := filepath.Dir(r.SbxBin)
+			if err := os.WriteFile(filepath.Join(sbxDir, "reject-exec-shell"), nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			req := grantAll(Request{
+				Name: mode, Prompt: "task input\n", SessionDir: dir, Workspace: fakeWorkspace{dir: realTempDir(t)},
+				Profile: Profile{Name: "builder", Sandbox: SandboxSbx, VCSAccess: true, SandboxImage: "custom-template"},
+				Env:     map[string]string{"TASK_SESSION_DIR": dir, "TASK_VALUE": "granted value"},
+			})
+			var reports []InvocationTiming
+			if mode == "timed" {
+				req.OnTiming = func(report InvocationTiming) { reports = append(reports, report) }
+			}
+			res, err := r.Run(t.Context(), req)
+			if err != nil || res == nil || res.IsError || res.ExitCode != 0 || res.ResultText != "task output" || !res.CostKnown || res.CostUSD != 0.02 {
+				t.Fatalf("run: %+v, %v", res, err)
+			}
+			for name, want := range map[string]string{"launches": "launch\n", "stderr.log": "task stderr"} {
+				if got, err := os.ReadFile(filepath.Join(dir, name)); err != nil || string(got) != want {
+					t.Errorf("%s = %q, %v", name, got, err)
+				}
+			}
+			if _, err := os.Stat(filepath.Join(sbxDir, "sbx-rm.txt")); err != nil {
+				t.Errorf("sandbox removal: %v", err)
+			}
+			if mode == "timed" {
+				if len(reports) != 1 {
+					t.Fatalf("reports = %+v, want one", reports)
+				}
+				assertTimingSession(t, reports[0], AgentClaude, TimingSbx, "2.1.353", TimingSucceeded, false, false)
+			}
+		})
 	}
 }
 
@@ -184,8 +245,8 @@ if [ "$1" = mcp ]; then echo '[]'; exit; fi
 	if err != nil || res == nil || len(reports) != 2 {
 		t.Fatalf("fallback: %+v, %v, reports %+v", res, err, reports)
 	}
-	assertTimingSession(t, reports[0], AgentClaude, TimingHost, "2.1.320", TimingFailed)
-	assertTimingSession(t, reports[1], AgentCodex, TimingHost, "0.162.1", TimingSucceeded)
+	assertTimingSession(t, reports[0], AgentClaude, TimingHost, "2.1.320", TimingFailed, true, false)
+	assertTimingSession(t, reports[1], AgentCodex, TimingHost, "0.162.1", TimingSucceeded, true, false)
 	if reports[0].ID == reports[1].ID {
 		t.Fatal("fallback reused invocation identity")
 	}
@@ -200,6 +261,89 @@ if [ "$1" = mcp ]; then echo '[]'; exit; fi
 	transcript, err := os.ReadFile(res.Transcript)
 	if err != nil || !strings.Contains(string(transcript), codexRecordedTurn[6]) {
 		t.Errorf("transcript missing original notification: %v", err)
+	}
+}
+
+func TestTimingCodexCorrelatesEarlyItemsOnResume(t *testing.T) {
+	const active = "turn-1"
+	const thread = "thread-abc"
+	for _, mode := range []string{"eof", "error", "reply", "ambiguous", "reply-resolves-ambiguity"} {
+		t.Run(mode, func(t *testing.T) {
+			inv := newInvocationTiming(AgentCodex, Profile{}, &Turn{})
+			inv.codex = &codexTiming{}
+			inv.report.Version = "0.162.1"
+			inv.dispatched = true
+			announce := func(f *codexFakeRPC, thread, turn string) {
+				f.notify("turn/started", map[string]any{
+					"threadId": thread, "turn": map[string]string{"id": turn, "status": "inProgress"},
+				})
+			}
+			item := codexRecordedTurn[6]
+			_, err, transcript := runCodexFakeConversation(t, codexRPCTurn{ResumeID: thread, Prompt: "new task", timing: inv}, func(f *codexFakeRPC) {
+				l, _ := f.recv()
+				f.respond(l.ID, map[string]any{})
+				f.recv()
+				l, _ = f.recv()
+				if l.Method != "thread/resume" {
+					t.Errorf("request = %s, want thread/resume", l.Method)
+				}
+				f.respond(l.ID, map[string]any{
+					"thread": map[string]any{"id": thread, "turns": []map[string]string{{"id": "history"}}},
+				})
+				l, _ = f.recv()
+				if l.Method != "turn/start" {
+					t.Errorf("request = %s, want turn/start", l.Method)
+				}
+				announce(f, thread, "history")
+				f.raw(strings.ReplaceAll(item, active, "history"))
+				announce(f, "unrelated-thread", active)
+				f.raw(strings.ReplaceAll(item, thread, "unrelated-thread"))
+				announce(f, thread, active)
+				announce(f, thread, active)
+				f.raw(item)
+				f.raw(item)
+				f.raw(strings.ReplaceAll(item, active, "unrelated-turn"))
+				f.raw(codexRecordedTurn[3])
+				switch mode {
+				case "eof":
+				case "error":
+					f.respondError(l.ID, -32603, "turn response lost")
+				case "ambiguous":
+					announce(f, thread, "unrelated-turn")
+				case "reply", "reply-resolves-ambiguity":
+					if mode == "reply-resolves-ambiguity" {
+						announce(f, thread, "unrelated-turn")
+					}
+					f.respond(l.ID, map[string]any{"turn": map[string]string{"id": active}})
+					f.raw(item)
+					f.raw(codexRecordedTurn[len(codexRecordedTurn)-1])
+				}
+			})
+			success := mode == "reply" || mode == "reply-resolves-ambiguity"
+			if (err == nil) != success || !strings.Contains(transcript, item) {
+				t.Fatalf("conversation = %v, transcript contains recorded item: %t", err, strings.Contains(transcript, item))
+			}
+			var report InvocationTiming
+			var result *Result
+			if success {
+				result = &Result{}
+			}
+			inv.finish(func(v InvocationTiming) { report = v }, result, err)
+			if mode == "ambiguous" {
+				if len(report.Calls) != 0 || report.ToolCoverage.Level != TimingUnknown {
+					t.Errorf("ambiguous timing: %+v", report)
+				}
+				return
+			}
+			if report.ToolCoverage.Level != TimingPartial || len(report.Calls) != 1 {
+				t.Fatalf("tool timing: %+v", report)
+			}
+			call := report.Calls[0]
+			if call.Kind != TimingMCPTool || call.Outcome != TimingSucceeded || call.ReportedDurationMS == nil ||
+				*call.ReportedDurationMS != 3 || !call.Interval.StartedAt.IsZero() || !call.Interval.EndedAt.IsZero() {
+				t.Errorf("expected the recorded execution with an unknown interval: %+v", call)
+			}
+		})
 	}
 }
 
@@ -228,7 +372,7 @@ func TestTimingCodexKeepsExecutionEvidenceThroughSandboxRemoval(t *testing.T) {
 			if err != nil || res == nil || res.IsError {
 				t.Fatalf("run: %+v, %v", res, err)
 			}
-			assertTimingSession(t, report, AgentCodex, placement, "0.136.0", TimingSucceeded)
+			assertTimingSession(t, report, AgentCodex, placement, "0.136.0", TimingSucceeded, true, false)
 			assertCodexTiming(t, report)
 		})
 	}
@@ -247,8 +391,8 @@ func TestTimingCodexReturnsObservedCallsOnExitWithoutAResult(t *testing.T) {
 	r := Runner{CodexBin: timingCodex(t, true, "0.162.1"), SbxBin: fakeSbx(t)}
 	// Simulate a sandbox that disappears before the runner can extract
 	// anything from it. Leave the granted host workspace intact.
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
+	ctx, cancel := context.WithCancelCause(t.Context())
+	defer cancel(nil)
 	reported := make(chan InvocationTiming, 1)
 	req.OnTiming = func(report InvocationTiming) { reported <- report }
 	type ending struct {
@@ -264,9 +408,10 @@ func TestTimingCodexReturnsObservedCallsOnExitWithoutAResult(t *testing.T) {
 		_, err := os.Stat(ready)
 		return err == nil
 	})
-	cancel()
+	cause := errors.New("worker revoked the turn")
+	cancel(cause)
 	got := <-ended
-	if got.result != nil || !errors.Is(got.err, context.Canceled) {
+	if got.result != nil || !errors.Is(got.err, cause) {
 		t.Fatalf("cancelled run = %+v, %v", got.result, got.err)
 	}
 	if _, err := os.Stat(filepath.Join(dir, ResultFile)); !os.IsNotExist(err) {
@@ -274,10 +419,7 @@ func TestTimingCodexReturnsObservedCallsOnExitWithoutAResult(t *testing.T) {
 	}
 	select {
 	case report := <-reported:
-		if report.Outcome != TimingCancelled || report.SessionCoverage.Level != TimingUnknown ||
-			report.Session.StartedAt.IsZero() || !report.Session.EndedAt.IsZero() {
-			t.Errorf("cancelled session timing: %+v", report)
-		}
+		assertTimingSession(t, report, AgentCodex, TimingSbx, "0.162.1", TimingCancelled, true, false)
 		assertCodexTiming(t, report)
 	default:
 		t.Fatal("cancelled invocation did not report")
@@ -372,7 +514,9 @@ runtime() {
 event 0 "" "" '"type":"rollout_started","root_thread_id":"thread-abc"'
 event 0 thread-abc earlier '"type":"inference_started","inference_call_id":"history"'
 event 2 thread-abc earlier '"type":"inference_completed","inference_call_id":"history"'
+event 1 old-child old-child-turn '"type":"inference_started","inference_call_id":"old-child-call"'
 event 0 thread-abc turn-1 '"type":"codex_turn_started"'
+event 6 old-child old-child-turn '"type":"inference_completed","inference_call_id":"old-child-call"'
 event 1 thread-abc turn-1 '"type":"inference_started","inference_call_id":"one","request_payload":{"path":"payloads/1.json"}'
 event 2 child child-turn '"type":"inference_started","inference_call_id":"two"'
 event 6 thread-abc turn-1 '"type":"inference_failed","inference_call_id":"one","error":"PRIVATE-ERROR"'
@@ -401,6 +545,9 @@ runtime 8 thread-abc turn-1 cmd ended completed 11 '{"source":"agent","status":"
 event 14 thread-abc turn-1 '"type":"tool_call_started","tool_call_id":"denied","kind":{"type":"exec_command"}'
 runtime 16 thread-abc turn-1 denied ended cancelled 12 '{"source":"agent","status":"declined","completed_at_ms":'"$((ms+16))"',"duration":{"secs":0,"nanos":0}}'
 event 44 thread-abc turn-1 '"type":"codex_turn_ended","status":"completed"'
+event 45 thread-abc next-turn '"type":"codex_turn_started"'
+event 46 child child-turn '"type":"inference_started","inference_call_id":"late-child-call"'
+event 47 child child-turn '"type":"inference_completed","inference_call_id":"late-child-call"'
 } > "$root/trace.jsonl"
 sed -n '8p' "$root/trace.jsonl" >> "$root/trace.jsonl.replay"
 cat "$root/trace.jsonl.replay" >> "$root/trace.jsonl"
@@ -429,7 +576,7 @@ func (g *timingStreamGate) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-func TestTimingExitPrecedesBlockedStreamConsumer(t *testing.T) {
+func TestTimingExitWithDelayedObservationKeepsOnlyTheLaunch(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("uses Linux process state to establish exit while the stream is blocked")
 	}
@@ -437,8 +584,15 @@ func TestTimingExitPrecedesBlockedStreamConsumer(t *testing.T) {
 		t.Run(string(placement), func(t *testing.T) {
 			dir := realTempDir(t)
 			pidFile := filepath.Join(dir, "cli.pid")
+			body := ""
+			if placement == TimingSbx {
+				body = `printf '%s\n' "$PPID" > "$TASK_SESSION_DIR/supervisor.pid"
+kill -STOP "$PPID"
+`
+			}
 			bin := agenttest.Script(t, "claude", `
 if [ "$1" = --version ]; then echo '2.1.353 (Claude Code)'; exit; fi
+`+body+`
 printf '%s\n' "$$" > "$CLI_PID_FILE"
 echo '{"type":"result","subtype":"success"}'
 `)
@@ -470,13 +624,31 @@ echo '{"type":"result","subtype":"success"}'
 			if err != nil {
 				t.Fatal(err)
 			}
+			var resumeSupervisor func()
+			if placement == TimingSbx {
+				parent, err := os.ReadFile(filepath.Join(dir, "supervisor.pid"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				parentPID, err := strconv.Atoi(strings.TrimSpace(string(parent)))
+				if err != nil {
+					t.Fatal(err)
+				}
+				resumeSupervisor = sync.OnceFunc(func() {
+					if err := syscall.Kill(parentPID, syscall.SIGCONT); err != nil {
+						t.Errorf("resume supervisor: %v", err)
+					}
+				})
+				defer resumeSupervisor()
+			}
 			eventually(t, "CLI exit with the stream still blocked", func() bool {
 				stat, err := os.ReadFile(filepath.Join("/proc", strings.TrimSpace(string(pid)), "stat"))
 				return os.IsNotExist(err) || strings.HasPrefix(string(stat[strings.LastIndexByte(string(stat), ')')+1:]), " Z ")
 			})
-			// Hold the real stream open beyond the separately observed exit.
-			time.Sleep(300 * time.Millisecond)
-			releasedAt := time.Now()
+			exitedBy := time.Now()
+			if resumeSupervisor != nil {
+				resumeSupervisor()
+			}
 			release()
 			if err := <-done; err != nil {
 				t.Fatal(err)
@@ -487,9 +659,9 @@ echo '{"type":"result","subtype":"success"}'
 			default:
 				t.Fatal("run returned before the timing callback")
 			}
-			assertTimingSession(t, report, AgentClaude, placement, "2.1.353", TimingSucceeded)
-			if !report.Session.EndedAt.Before(releasedAt.Add(-150 * time.Millisecond)) {
-				t.Errorf("CLI exit %v includes the blocked stream through %v", report.Session.EndedAt, releasedAt)
+			assertTimingSession(t, report, AgentClaude, placement, "2.1.353", TimingSucceeded, true, false)
+			if report.Session.StartedAt.After(exitedBy) {
+				t.Errorf("confirmed launch %v followed observed exit by %v", report.Session.StartedAt, exitedBy)
 			}
 		})
 	}
@@ -537,14 +709,19 @@ exit 127
 					if len(reports) != 1 {
 						t.Fatalf("launched CLI reports = %+v", reports)
 					}
-					assertTimingSession(t, reports[0], AgentClaude, placement, "2.1.353", TimingFailed)
+					assertTimingSession(t, reports[0], AgentClaude, placement, "2.1.353", TimingFailed, true, false)
 					return
 				}
-				for _, report := range reports {
-					if !report.Session.StartedAt.IsZero() || !report.Session.EndedAt.IsZero() || report.SessionCoverage.Level != TimingUnknown {
-						t.Errorf("failure before CLI start acquired a session interval: %+v", report)
+				if outcome == "exec-failure" {
+					if len(reports) != 0 {
+						t.Errorf("failed CLI exec produced reports: %+v", reports)
 					}
+					return
 				}
+				if len(reports) != 1 {
+					t.Fatalf("rejected profile reports = %+v, want one report with unknown boundaries", reports)
+				}
+				assertTimingSession(t, reports[0], AgentClaude, placement, "", TimingFailed, false, false)
 			})
 		}
 	}
@@ -588,18 +765,6 @@ echo '{"type":"message_end","message":{"role":"assistant","stopReason":"stop"}}'
 	}
 }
 
-func TestTimingRecoversAnExitAfterALostLaunchMarker(t *testing.T) {
-	timing := &invocationTiming{report: InvocationTiming{ID: "fixture"}}
-	report := []byte("CLI stderr\x1efixture start \x1efixture end 1700000000001\x1eafter")
-	stderr := timing.readClock(report)
-	if got := string(stderr); got != "CLI stderr\x1efixture start after" {
-		t.Errorf("remaining stderr = %q", got)
-	}
-	if !timing.report.Session.StartedAt.IsZero() || !timing.report.Session.EndedAt.Equal(time.UnixMilli(1700000000001)) {
-		t.Errorf("independent boundaries = %+v", timing.report.Session)
-	}
-}
-
 func TestTimingCodexKeepsUnverifiedVersionUnknown(t *testing.T) {
 	bin := agenttest.Script(t, "codex", `
 if [ "$1" = --version ]; then echo 'codex-cli 0.162.2'; exit; fi
@@ -613,7 +778,7 @@ if [ "$1" = --version ]; then echo 'codex-cli 0.162.2'; exit; fi
 	if err != nil || res == nil || res.IsError {
 		t.Fatalf("run = %+v, %v", res, err)
 	}
-	assertTimingSession(t, report, AgentCodex, TimingHost, "0.162.2", TimingSucceeded)
+	assertTimingSession(t, report, AgentCodex, TimingHost, "0.162.2", TimingSucceeded, true, false)
 	if !slices.Contains(report.ModelCoverage.Reasons, TimingUnsupportedVersion) ||
 		report.ModelCoverage.Level != TimingUnknown || report.ToolCoverage.Level != TimingUnknown || len(report.Calls) != 0 {
 		t.Errorf("unsupported version produced call timing: %+v", report)

@@ -338,7 +338,7 @@ func TestLandlockEnforcesWhatASessionReports(t *testing.T) {
 	if err != nil || res.IsError {
 		t.Fatalf("run: %+v, %v", res, err)
 	}
-	assertTimingSession(t, timing, AgentClaude, TimingConfinedHost, "2.1.353", TimingSucceeded)
+	assertTimingSession(t, timing, AgentClaude, TimingConfinedHost, "2.1.353", TimingSucceeded, true, false)
 	got := probes(t, out)
 	t.Logf("probes: %v", got)
 	for probe, allowed := range said {

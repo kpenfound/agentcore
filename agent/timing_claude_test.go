@@ -24,7 +24,7 @@ func TestTimingClaudeReceivesPrivateAttemptsAndExecutionSpans(t *testing.T) {
 	for _, placement := range []TimingPlacement{TimingHost, TimingSbx} {
 		t.Run(string(placement), func(t *testing.T) {
 			report, result := runClaudeTimingFixture(t, placement, "attempts")
-			assertTimingSession(t, report, AgentClaude, placement, "2.1.353", TimingSucceeded)
+			assertTimingSession(t, report, AgentClaude, placement, "2.1.353", TimingSucceeded, true, false)
 			var durations []string
 			ids := make(map[string]bool)
 			for _, call := range report.Calls {
@@ -55,7 +55,7 @@ func TestTimingClaudeReceivesPrivateAttemptsAndExecutionSpans(t *testing.T) {
 
 func TestTimingClaudeCleanInteractionWithoutCallsRemainsUnknown(t *testing.T) {
 	report, _ := runClaudeTimingFixture(t, TimingHost, "silent")
-	assertTimingSession(t, report, AgentClaude, TimingHost, "2.1.353", TimingSucceeded)
+	assertTimingSession(t, report, AgentClaude, TimingHost, "2.1.353", TimingSucceeded, true, false)
 	if len(report.Calls) != 0 || report.ModelCoverage.Level != TimingUnknown || report.ToolCoverage.Level != TimingUnknown {
 		t.Fatalf("empty batch treated as proven zero: %+v", report)
 	}
@@ -132,7 +132,7 @@ echo '{"type":"result","subtype":"success"}'
 				if err != nil || res == nil || res.IsError {
 					t.Fatalf("Claude run = %+v, %v", res, err)
 				}
-				assertTimingSession(t, report, AgentClaude, place, "2.1.353", TimingSucceeded)
+				assertTimingSession(t, report, AgentClaude, place, "2.1.353", TimingSucceeded, true, false)
 				if report.ModelCoverage.Level != TimingUnknown || report.ToolCoverage.Level != TimingUnknown ||
 					len(report.Calls)+len(report.LogicalRequests) != 0 {
 					t.Errorf("unverified exporter contributed timing: %+v", report)
