@@ -74,12 +74,13 @@ The caller also supplies:
 
 ### Measure invocation timing
 
-Set `Request.OnTiming` to receive one `agent.InvocationTiming` per CLI
-launch. The callback runs before `Runner.Run`, `Runner.RunRestricted` or a
-prepared session's `Run` returns, including runs that return an error without a
-`Result`. Each launch has its own opaque ID, including retries, fallbacks and
-resumes. Call IDs are opaque and local to that launch. Synchronize the callback
-if it writes to state shared by concurrent runs.
+Set `Request.OnTiming` for Claude Code or Codex on the host, a confined
+host, or sbx. The callback receives an `agent.InvocationTiming` before
+`Runner.Run`, `Runner.RunRestricted` or a prepared session's `Run` returns,
+including runs that return an error without a `Result`. Each invocation
+has its own opaque ID, including retries, fallbacks and resumes. Call IDs
+are opaque and local to that invocation. Synchronize callbacks that write
+to shared state.
 
 ```go
 req.OnTiming = func(timing agent.InvocationTiming) {
@@ -89,60 +90,81 @@ req.OnTiming = func(timing agent.InvocationTiming) {
 result, err := runner.Run(ctx, req)
 ```
 
-Session and call intervals use UTC, with a half-open `[StartedAt, EndedAt)`
-convention. A zero boundary means the boundary is unknown. The session clock
-observes the CLI launch and exit where the process runs, on the host or inside
-sbx. It excludes preparation, probes, dispatch, sandbox removal and timing
-collection. A forced sandbox removal can leave only the launch boundary. The
-ordinary `Result.StartedAt` and `Result.Duration` continue to measure the
-runner lifecycle.
+Session and call intervals use half-open UTC boundaries
+`[StartedAt, EndedAt)`. A zero timestamp means the boundary is unknown.
+The runner observes direct host and Landlock launches at process start
+and uses Linux pidfds or macOS process notifications to observe exit.
+Seatbelt and sbx use a supervisor on the execution machine. It records
+start after the CLI's exec succeeds and observes exit independently of
+stream processing. It needs `/bin/sh` and `/usr/bin/python3` within the
+existing grants. If the supervisor is unavailable, timing can report
+unknown boundaries. Forced sandbox removal can leave only a launch
+timestamp. An unconfirmed wrapper launch contributes no session interval.
+The runner's `Result.StartedAt` and `Result.Duration` measure its broader
+lifecycle.
 
 Read `SessionCoverage`, `ModelCoverage` and `ToolCoverage` separately.
 `complete` session coverage requires both boundaries on the execution clock.
-`partial` call coverage means the report contains observations and the full
-set of calls is unproven. `unknown` means the evidence for that signal is
-absent. A duration with no established interval cannot locate that call within
-the session. Observed tool execution with missing type metadata appears as
-`TimingUnclassifiedTool`. Call intervals can overlap. Complete call coverage and measured
-zero both require authoritative accounting for the full set of calls. The
-provider signals below supply no such guarantee, even after a clean exit.
-Treat the residual session time as unknown when call coverage is incomplete.
+`partial` call coverage means some evidence exists and the full set of
+calls is unproven. `unknown` means the signal is absent. An execution
+duration with an unknown interval has no position on the session clock.
+Calls can overlap. Complete call coverage and measured zero both require
+authoritative accounting for the invocation's full set of calls. Treat
+the residual session time as unknown when call coverage is incomplete.
 
-| CLI | Timing evidence on host, confined host and sbx |
-| --- | --- |
-| Claude Code | For 2.1.321 and later, enhanced OpenTelemetry can provide tool execution spans and single-attempt model spans. Permission spans contribute no execution time. The 2.1.353 release documents one `api_request` event per try, including stopped and retried replies. An attempt supersedes a correlated single-attempt span. Retry-inclusive or ambiguous spans appear in `LogicalRequests`, outside the individual attempts in `Calls`. |
-| Codex | The 0.136.0 and 0.162.1 sources describe rollout inference and runtime tool events. The app-server schema provides execution durations for commands, MCP tools and dynamic tools where available. A compatible runtime boundary can anchor duration recovery. Item lifecycle timestamps and approval refusals contribute no execution interval. |
+**Claude Code.** Agentcore reports session timing and leaves model and
+tool coverage unknown on the host, under confinement and in sbx. It
+preserves the CLI's export settings and opens no collector for the
+invocation. Collection would require an enforceable private route and
+disabled content capture through the CLI's exit flush. The effective
+settings can depend on generic and per-signal OTLP settings, proxies,
+beta tracing, user settings, local files and drop-ins, OS policy, policy
+helpers, cached or refreshed server policy, and Enterprise Admin Console
+settings. The supported placements lack a guarantee that covers all of
+these sources. [Claude telemetry precedence](https://code.claude.com/docs/en/monitoring-usage#how-managed-settings-lock-the-otlp-destination) · [Managed settings](https://code.claude.com/docs/en/managed-settings)
 
-Claude requires private OTLP/HTTP routing. The receiver listens on host
-loopback using an invocation secret. For sbx, the runner grants only that
-sandbox access to the receiver through `host.docker.internal` and removes the
-port rule during cleanup. Detected telemetry settings or a refused route can
-leave call collection unavailable. Enable opt-in only on workers where Claude
-Code can use the private endpoint without a managed or Enterprise Admin
-Console collector overriding it. Prompt, response and tool content options
-are off. The CLI batches locally and has a bounded exit flush. The runner
-uses one-second export and flush settings, caps accepted data and drains the
-receiver for up to 250 ms on return. [Claude monitoring](https://code.claude.com/docs/en/monitoring-usage#traces-beta) · [Export and flush](https://code.claude.com/docs/en/agent-sdk/observability#flush-telemetry-from-short-lived-calls) · [Claude Code releases](https://code.claude.com/docs/en/changelog)
+The offline Claude fixture has a private exporter with no managed policy
+sources. It exercises timed `api_request` events for individual tries,
+including stopped and retried responses as documented for 2.1.353.
+`api_error` can describe retry exhaustion and does not establish one
+try, even when it reports an attempt count of one. Retry-inclusive and
+ambiguous `llm_request` spans belong in `LogicalRequests`. Only an
+unambiguous single-try span can supply an interval in `Calls`.
+`tool.execution` measures the tool body separately from permission.
+Batched exports can omit observations at forced exit.
+[Claude monitoring](https://code.claude.com/docs/en/monitoring-usage#traces-beta) · [Claude Code releases](https://code.claude.com/docs/en/changelog)
 
-Codex needs a host-backed, writable session directory in the turn's grants.
-For sbx, the runner verifies that the guest can read a marker from that
-directory before enabling rollout output. Codex writes a diagnostic bundle
-that can contain full requests, responses and tool results. This adds disk
-and I/O costs proportional to the CLI's diagnostic output. The runner reads
-only bounded `trace.jsonl` metadata, leaves the existing app-server transcript
-format in place and removes the private directory before the callback,
-including on failure or cancellation. Use app-server observations when
-rollout storage is unavailable. sbx session clock capture needs a guest
-`date` with millisecond formatting. Ordinary container placements can report observed Codex item
-durations with unknown session bounds. [Codex 0.136.0 rollout format](https://github.com/openai/codex/tree/rust-v0.136.0/codex-rs/rollout-trace) · [Codex 0.162.1 rollout format](https://github.com/openai/codex/tree/rust-v0.162.1/codex-rs/rollout-trace) · [Item completion schema](https://github.com/openai/codex/blob/rust-v0.136.0/codex-rs/app-server-protocol/schema/json/v2/ItemCompletedNotification.json)
+**Codex.** Call extraction supports 0.136.0 and 0.162.1 on the host, under
+confinement and in sbx. Rollout inference events can establish provider
+request intervals, including failure and cancellation. For tools the
+runner uses verified native runtime boundaries and command or MCP execution
+durations. Dynamic-tool item durations can include time waiting for the
+client. The MCP compatibility events bracket item lifetime, which can
+include approval. An approved MCP completion can supply an execution
+duration with an unknown interval. Skipped, refused and cancelled
+approvals supply no execution evidence. Correlation IDs and item
+timestamps alone supply no execution anchors. In 0.162.1, the command
+completion compatibility event carries the item timestamp. A matched
+unified-exec launch marker can anchor its duration.
 
-On each worker, run the configured executable with `--version` in the same
-placement as the turn. Enable the callback for a turn known to make model and
-tool calls, then check the reported version, boundaries and call coverage.
-Use the same check on fleet workers and for both native and MCP calls. The
-release schemas, source and offline fixtures describe the signals the runner
-can interpret. The worker's report shows which signals reached it in that
-invocation.
+Rollout tracing requires a host-backed, writable session directory
+in the turn's grants. In sbx the runner checks the guest's access to
+an invocation marker there before enabling tracing. Codex writes a
+private diagnostic bundle that can contain requests, responses and tool
+data. This adds disk and I/O costs proportional to the CLI's diagnostic
+output. The runner reads bounded timing metadata from the event log and
+referenced runtime records, preserves the app-server transcript format
+and removes the private directory before the callback, including on
+failure or cancellation. App-server durations can still be available
+without rollout storage. [Codex 0.136.0 rollout format](https://github.com/openai/codex/tree/rust-v0.136.0/codex-rs/rollout-trace) · [Codex 0.162.1 rollout format](https://github.com/openai/codex/tree/rust-v0.162.1/codex-rs/rollout-trace) · [Item completion schema](https://github.com/openai/codex/blob/rust-v0.162.1/codex-rs/app-server-protocol/schema/json/v2/ItemCompletedNotification.json)
+
+On each local or fleet worker, run the configured executable with
+`--version` in the placement used by the turn. Enable the callback
+for a turn known to make model, native tool and MCP calls. Inspect the
+reported version, boundaries and coverage. For Claude, verify session
+timing independently of the worker's effective telemetry policy. The
+fixtures exercise documented signals. The worker's report determines
+which supported signals reached that invocation.
 
 ### Price codex sessions
 

@@ -41,6 +41,10 @@ func (s seatbeltConfiner) Check(Confinement) error {
 
 // Start starts cmd as sandbox-exec's command, under the profile c becomes.
 func (s seatbeltConfiner) Start(cmd *exec.Cmd, c Confinement) error {
+	return s.startTimed(cmd, c, nil)
+}
+
+func (s seatbeltConfiner) startTimed(cmd *exec.Cmd, c Confinement, timing *invocationTiming) error {
 	// A command exec.Cmd has refused is not started, confined or not.
 	if cmd.Err != nil {
 		return cmd.Err
@@ -52,7 +56,16 @@ func (s seatbeltConfiner) Start(cmd *exec.Cmd, c Confinement) error {
 	if err != nil {
 		return err
 	}
-	args := append([]string{s.bin, "-p", profile, cmd.Path}, cmd.Args[1:]...)
+	path, cliArgs := cmd.Path, cmd.Args[1:]
+	if timing != nil {
+		const shell = "/bin/sh"
+		resolved, err := filepath.EvalSymlinks(shell)
+		if err == nil && findMount(append(slices.Clone(c.Mounts), c.System...), resolved) != nil &&
+			!slices.ContainsFunc(c.Denied, func(denied string) bool { return inside(denied, resolved) }) {
+			path, cliArgs = shell, timingShellArgs(timing.report.ID, "", path, cliArgs)
+		}
+	}
+	args := append([]string{s.bin, "-p", profile, path}, cliArgs...)
 	cmd.Path, cmd.Args = s.bin, args
 	return cmd.Start()
 }

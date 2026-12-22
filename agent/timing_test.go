@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -207,7 +208,7 @@ func TestTimingCodexKeepsExecutionEvidenceThroughSandboxRemoval(t *testing.T) {
 		t.Run(string(placement), func(t *testing.T) {
 			dir := realTempDir(t)
 			req := Request{Name: "timing", Workspace: fakeWorkspace{dir: realTempDir(t)}, SessionDir: dir, Profile: codexRole("gpt-5")}
-			r := Runner{CodexBin: timingCodex(t, false)}
+			r := Runner{CodexBin: timingCodex(t, false, "0.136.0")}
 			if placement == TimingSbx {
 				req.Profile.Sandbox = SandboxSbx
 				req.Env = map[string]string{"TASK_SESSION_DIR": dir}
@@ -243,7 +244,7 @@ func TestTimingCodexReturnsObservedCallsOnExitWithoutAResult(t *testing.T) {
 	req.Profile.Sandbox = SandboxSbx
 	req.Grants = nil
 	req = grantAll(req)
-	r := Runner{CodexBin: timingCodex(t, true), SbxBin: fakeSbx(t)}
+	r := Runner{CodexBin: timingCodex(t, true, "0.162.1"), SbxBin: fakeSbx(t)}
 	// Simulate a sandbox that disappears before the runner can extract
 	// anything from it. Leave the granted host workspace intact.
 	ctx, cancel := context.WithCancel(t.Context())
@@ -316,11 +317,19 @@ func assertCodexTiming(t *testing.T, report InvocationTiming) {
 	}
 	slices.Sort(measured)
 	slices.Sort(partial)
-	if want := []string{"mcp_tool:succeeded:9ms", "model_request:cancelled:12ms", "model_request:failed:5ms", "model_request:succeeded:8ms", "native_tool:succeeded:4ms", "native_tool:succeeded:6ms"}; !slices.Equal(measured, want) {
-		t.Errorf("measured calls = %v, want %v", measured, want)
+	wantMeasured := []string{"model_request:cancelled:12ms", "model_request:failed:5ms", "model_request:succeeded:8ms", "native_tool:succeeded:6ms"}
+	wantPartial := []string{"mcp_tool:failed:2", "mcp_tool:succeeded:3", "mcp_tool:succeeded:9", "model_request:"}
+	if report.Version == "0.136.0" {
+		wantMeasured = append(wantMeasured, "native_tool:succeeded:4ms")
+		slices.Sort(wantMeasured)
+	} else {
+		wantPartial = append(wantPartial, "native_tool:succeeded:4")
 	}
-	if want := []string{"mcp_tool:succeeded:3", "model_request:"}; !slices.Equal(partial, want) {
-		t.Errorf("partial calls = %v, want %v", partial, want)
+	if !slices.Equal(measured, wantMeasured) {
+		t.Errorf("measured calls = %v, want %v", measured, wantMeasured)
+	}
+	if !slices.Equal(partial, wantPartial) {
+		t.Errorf("partial calls = %v, want %v", partial, wantPartial)
 	}
 	if report.ModelCoverage.Level != TimingPartial || report.ToolCoverage.Level != TimingPartial ||
 		!slices.Contains(report.ModelCoverage.Reasons, TimingIncompleteSource) {
@@ -333,7 +342,7 @@ func assertCodexTiming(t *testing.T, report InvocationTiming) {
 	}
 }
 
-func timingCodex(t *testing.T, pause bool) string {
+func timingCodex(t *testing.T, pause bool, version string) string {
 	t.Helper()
 	after := "cat <<'RECORDED'\n" + codexRecordedTurn[len(codexRecordedTurn)-1] + "\nRECORDED\ncat >/dev/null\n"
 	if pause {
@@ -342,7 +351,7 @@ func timingCodex(t *testing.T, pause bool) string {
 		after = "touch \"$TIMING_READY\"\nread -r interrupt\nexec sleep 60\n"
 	}
 	return agenttest.Script(t, "codex", `
-if [ "$1" = --version ]; then echo 'codex-cli 0.136.0'; exit; fi
+if [ "$1" = --version ]; then echo 'codex-cli `+version+`'; exit; fi
 `+codexAppServerHandshake("thread-abc", "turn-1")+`
 root="$CODEX_ROLLOUT_TRACE_ROOT/trace-fake-thread"
 mkdir -p "$root/payloads"
@@ -353,6 +362,11 @@ event() {
     seq=$((seq+1))
     printf '{"schema_version":1,"seq":%s,"wall_time_unix_ms":%s,"rollout_id":"fixture","thread_id":"%s","codex_turn_id":"%s","payload":{%s}}\n' \
       "$seq" "$((ms+$1))" "$2" "$3" "$4"
+}
+runtime() {
+    payload=$8
+    printf '{"call_id":"%s",%s\n' "$4" "${payload#?}" > "$root/payloads/$7.json"
+    event "$1" "$2" "$3" '"type":"tool_call_runtime_'$5'","tool_call_id":"'$4'","status":"'$6'","runtime_payload":{"raw_payload_id":"raw_payload:'$7'","path":"payloads/'$7'.json","kind":{"type":"tool_runtime_event"}}'
 }
 {
 event 0 "" "" '"type":"rollout_started","root_thread_id":"thread-abc"'
@@ -367,26 +381,241 @@ event 10 child child-turn '"type":"inference_completed","inference_call_id":"two
 printf 'broken JSON\n'
 event 19 thread-abc turn-1 '"type":"inference_cancelled","inference_call_id":"retry"'
 event 20 thread-abc turn-1 '"type":"inference_started","inference_call_id":"lost-end"'
-event 2 thread-abc turn-1 '"type":"tool_call_started","tool_call_id":"runtime-mcp","model_visible_call_id":"exec-wire","kind":{"type":"other","name":"PRIVATE-TOOL"}'
-event 2 "" "" '"type":"mcp_tool_call_correlation_assigned","tool_call_id":"exec-wire","mcp_call_id":"mcp-bridge-id"'
-event 4 thread-abc turn-1 '"type":"tool_call_runtime_started","tool_call_id":"runtime-mcp"'
-event 13 thread-abc turn-1 '"type":"tool_call_runtime_ended","tool_call_id":"runtime-mcp","status":"completed"'
+event 1 thread-abc turn-1 '"type":"tool_call_started","tool_call_id":"runtime-mcp","model_visible_call_id":"exec-wire","kind":{"type":"other","name":"PRIVATE-TOOL"}'
+runtime 2 thread-abc turn-1 exec-wire started '' 2 '{"invocation":{"server":"test","tool":"test"}}'
+event 30 "" "" '"type":"mcp_tool_call_correlation_assigned","tool_call_id":"exec-wire","mcp_call_id":"mcp-bridge-id"'
+runtime 40 thread-abc turn-1 exec-wire ended completed 3 '{"invocation":{"server":"test","tool":"test"},"duration":{"secs":0,"nanos":9000000},"result":{"Ok":{}}}'
+runtime 3 thread-abc turn-1 cancelled started '' 4 '{"invocation":{"server":"test","tool":"test"}}'
+runtime 41 thread-abc turn-1 cancelled ended failed 5 '{"invocation":{"server":"test","tool":"test"},"duration":{"secs":0,"nanos":0},"result":{"Err":"PRIVATE"}}'
+runtime 4 child child-turn skipped started '' 6 '{"invocation":{"server":"test","tool":"test"}}'
+runtime 42 child child-turn skipped ended failed 7 '{"invocation":{"server":"test","tool":"test"},"duration":{"secs":0,"nanos":0},"result":{"Err":"PRIVATE"}}'
+runtime 43 child child-turn failed-execution ended failed 8 '{"invocation":{"server":"test","tool":"test"},"duration":{"secs":0,"nanos":2000000},"result":{"Err":"PRIVATE"}}'
+event 5 child child-turn '"type":"tool_call_runtime_started","tool_call_id":"unknown-runtime"'
+event 39 child child-turn '"type":"tool_call_runtime_ended","tool_call_id":"unknown-runtime","status":"completed"'
 event 4 child child-turn '"type":"tool_call_started","tool_call_id":"nested-native","kind":{"type":"exec_command"}'
-event 5 child child-turn '"type":"tool_call_runtime_started","tool_call_id":"nested-native"'
-event 11 child child-turn '"type":"tool_call_runtime_ended","tool_call_id":"nested-native","status":"completed"'
-event 8 thread-abc turn-1 '"type":"tool_call_runtime_ended","tool_call_id":"cmd","status":"completed"'
+runtime 5 child child-turn nested-native started '' 9 '{"source":"unified_exec_startup","process_id":"one","started_at_ms":'"$((ms+5))"'}'
+native_end=11
+if [ '`+version+`' = 0.162.1 ]; then native_end=25; fi
+runtime "$native_end" child child-turn nested-native ended completed 10 '{"source":"unified_exec_startup","process_id":"one","status":"completed","completed_at_ms":'"$((ms+native_end))"',"duration":{"secs":0,"nanos":6000000}}'
+runtime 8 thread-abc turn-1 cmd ended completed 11 '{"source":"agent","status":"completed","completed_at_ms":'"$((ms+8))"',"duration":{"secs":0,"nanos":4000000}}'
 event 14 thread-abc turn-1 '"type":"tool_call_started","tool_call_id":"denied","kind":{"type":"exec_command"}'
-event 16 thread-abc turn-1 '"type":"tool_call_runtime_ended","tool_call_id":"denied","status":"cancelled"'
-event 22 thread-abc turn-1 '"type":"codex_turn_ended","status":"completed"'
+runtime 16 thread-abc turn-1 denied ended cancelled 12 '{"source":"agent","status":"declined","completed_at_ms":'"$((ms+16))"',"duration":{"secs":0,"nanos":0}}'
+event 44 thread-abc turn-1 '"type":"codex_turn_ended","status":"completed"'
 } > "$root/trace.jsonl"
 sed -n '8p' "$root/trace.jsonl" >> "$root/trace.jsonl.replay"
 cat "$root/trace.jsonl.replay" >> "$root/trace.jsonl"
-sleep 0.03
+sleep 0.06
 cat <<'ITEMS'
-{"method":"item/completed","params":{"item":{"type":"mcpToolCall","id":"mcp-bridge-id","status":"completed","durationMs":99},"threadId":"thread-abc","turnId":"turn-1"}}
+{"method":"item/completed","params":{"item":{"type":"mcpToolCall","id":"mcp-bridge-id","status":"completed","durationMs":9},"threadId":"thread-abc","turnId":"turn-1"}}
+{"method":"item/completed","params":{"item":{"type":"dynamicToolCall","id":"client-wait","status":"failed","success":false,"durationMs":700},"threadId":"thread-abc","turnId":"turn-1"}}
+{"method":"item/started","params":{"item":{"type":"mcpToolCall","id":"cancelled","status":"inProgress"},"threadId":"thread-abc","turnId":"turn-1","startedAtMs":1}}
+{"method":"item/completed","params":{"item":{"type":"mcpToolCall","id":"cancelled","status":"failed","durationMs":0},"threadId":"thread-abc","turnId":"turn-1","completedAtMs":1111}}
 {"method":"item/completed","params":{"item":{"type":"commandExecution","id":"cmd","status":"completed","durationMs":4},"threadId":"thread-abc","turnId":"turn-1"}}
 {"method":"item/completed","params":{"item":{"type":"commandExecution","id":"denied","status":"declined","durationMs":0},"threadId":"thread-abc","turnId":"turn-1"}}
 ITEMS
 cat <<'RECORDED'
 `+strings.Join(codexRecordedTurn[:len(codexRecordedTurn)-1], "\n")+"\nRECORDED\n"+after)
+}
+
+type timingStreamGate struct {
+	entered chan struct{}
+	resume  chan struct{}
+	once    sync.Once
+}
+
+func (g *timingStreamGate) Write(p []byte) (int, error) {
+	g.once.Do(func() { close(g.entered) })
+	<-g.resume
+	return len(p), nil
+}
+
+func TestTimingExitPrecedesBlockedStreamConsumer(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("uses Linux process state to establish exit while the stream is blocked")
+	}
+	for _, placement := range []TimingPlacement{TimingHost, TimingSbx} {
+		t.Run(string(placement), func(t *testing.T) {
+			dir := realTempDir(t)
+			pidFile := filepath.Join(dir, "cli.pid")
+			bin := agenttest.Script(t, "claude", `
+if [ "$1" = --version ]; then echo '2.1.353 (Claude Code)'; exit; fi
+printf '%s\n' "$$" > "$CLI_PID_FILE"
+echo '{"type":"result","subtype":"success"}'
+`)
+			gate := &timingStreamGate{entered: make(chan struct{}), resume: make(chan struct{})}
+			release := sync.OnceFunc(func() { close(gate.resume) })
+			defer release()
+			r := Runner{ClaudeBin: bin, Stream: gate}
+			req := Request{Name: "slow-consumer", SessionDir: dir, Workspace: fakeWorkspace{dir: realTempDir(t)},
+				Profile: Profile{Name: "builder"}, Env: map[string]string{"CLI_PID_FILE": pidFile, "TASK_SESSION_DIR": dir}}
+			if placement == TimingSbx {
+				req.Profile.Sandbox = SandboxSbx
+				r.SbxBin = fakeSbx(t)
+			}
+			reports := make(chan InvocationTiming, 1)
+			req.OnTiming = func(report InvocationTiming) { reports <- report }
+			done := make(chan error, 1)
+			go func() {
+				_, err := r.Run(t.Context(), grantAll(req))
+				done <- err
+			}()
+			select {
+			case <-gate.entered:
+			case err := <-done:
+				t.Fatalf("run ended before writing to the stream: %v", err)
+			case <-time.After(10 * time.Second):
+				t.Fatal("stream did not receive the CLI result")
+			}
+			pid, err := os.ReadFile(pidFile)
+			if err != nil {
+				t.Fatal(err)
+			}
+			eventually(t, "CLI exit with the stream still blocked", func() bool {
+				stat, err := os.ReadFile(filepath.Join("/proc", strings.TrimSpace(string(pid)), "stat"))
+				return os.IsNotExist(err) || strings.HasPrefix(string(stat[strings.LastIndexByte(string(stat), ')')+1:]), " Z ")
+			})
+			// Hold the real stream open beyond the separately observed exit.
+			time.Sleep(300 * time.Millisecond)
+			releasedAt := time.Now()
+			release()
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+			var report InvocationTiming
+			select {
+			case report = <-reports:
+			default:
+				t.Fatal("run returned before the timing callback")
+			}
+			assertTimingSession(t, report, AgentClaude, placement, "2.1.353", TimingSucceeded)
+			if !report.Session.EndedAt.Before(releasedAt.Add(-150 * time.Millisecond)) {
+				t.Errorf("CLI exit %v includes the blocked stream through %v", report.Session.EndedAt, releasedAt)
+			}
+		})
+	}
+}
+
+func TestTimingDistinguishesWrapperFailureFromEarlyCLIExit(t *testing.T) {
+	for _, placement := range []TimingPlacement{TimingConfinedHost, TimingSbx} {
+		for _, outcome := range []string{"exec-failure", "early-exit", "profile-rejection"} {
+			if placement == TimingSbx && outcome == "profile-rejection" {
+				continue
+			}
+			t.Run(string(placement)+"/"+outcome, func(t *testing.T) {
+				cli := agenttest.Script(t, "claude", `
+if [ "$1" = --version ]; then echo '2.1.353 (Claude Code)'; exit; fi
+exit 127
+`)
+				if outcome == "exec-failure" {
+					if err := os.WriteFile(cli, []byte("#!/nonexistent-agentcore-interpreter\n"), 0o755); err != nil {
+						t.Fatal(err)
+					}
+				}
+				l := newConfinedLayout(t)
+				req := l.turn()
+				req.Env["TASK_SESSION_DIR"] = l.session
+				r := Runner{ClaudeBin: cli}
+				if placement == TimingSbx {
+					req.Profile.Sandbox = SandboxSbx
+					r.SbxBin = fakeSbx(t)
+				} else {
+					req.Profile.Confine = true
+					wrapper := "shift 2\nexec \"$@\"\n"
+					if outcome == "profile-rejection" {
+						wrapper = "echo 'profile rejected' >&2\nexit 127\n"
+					}
+					r.Confiner = seatbeltConfiner{bin: agenttest.Script(t, "sandbox-exec", wrapper)}
+					r.SystemPaths = []Mount{{Path: "/usr/bin", Access: ReadOnly}, {Path: "/bin", Access: ReadOnly}}
+				}
+				var reports []InvocationTiming
+				req.OnTiming = func(report InvocationTiming) { reports = append(reports, report) }
+				res, err := r.Run(t.Context(), grantAll(req))
+				if err != nil || res == nil || !res.IsError || res.ExitCode != 127 {
+					t.Fatalf("run = %+v, %v", res, err)
+				}
+				if outcome == "early-exit" {
+					if len(reports) != 1 {
+						t.Fatalf("launched CLI reports = %+v", reports)
+					}
+					assertTimingSession(t, reports[0], AgentClaude, placement, "2.1.353", TimingFailed)
+					return
+				}
+				for _, report := range reports {
+					if !report.Session.StartedAt.IsZero() || !report.Session.EndedAt.IsZero() || report.SessionCoverage.Level != TimingUnknown {
+						t.Errorf("failure before CLI start acquired a session interval: %+v", report)
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestTimingSkipsOtherBackendsContainersAndOptOut(t *testing.T) {
+	for _, mode := range []string{"other-backend", "container", "opt-out"} {
+		t.Run(mode, func(t *testing.T) {
+			dir := realTempDir(t)
+			body := `
+if [ "$1" = --version ]; then
+    touch "$TASK_SESSION_DIR/unexpected-version-probe"
+fi
+echo '{"type":"result","subtype":"success"}'
+`
+			r := Runner{ClaudeBin: agenttest.Script(t, "claude", body), PiBin: agenttest.Script(t, "pi", body+`
+echo '{"type":"message_end","message":{"role":"assistant","stopReason":"stop"}}'
+`)}
+			req := Request{Name: mode, SessionDir: dir, Workspace: fakeWorkspace{dir: realTempDir(t)},
+				Profile: Profile{Name: "builder"}, Env: map[string]string{"TASK_SESSION_DIR": dir},
+				OnTiming: func(r InvocationTiming) { t.Errorf("excluded run produced a timing report: %+v", r) }}
+			switch mode {
+			case "other-backend":
+				req.Profile.Agent = AgentPi
+			case "container":
+				req.Profile.Sandbox = SandboxContainer
+				req.Profile.SandboxImage = "img"
+				r.DockerBin = fakeDocker(t, "img")
+			case "opt-out":
+				req.OnTiming = nil
+			}
+			res, err := r.Run(t.Context(), grantAll(req))
+			if err != nil || res == nil || res.IsError {
+				t.Fatalf("excluded run = %+v, %v", res, err)
+			}
+			if _, err := os.Stat(filepath.Join(dir, "unexpected-version-probe")); !os.IsNotExist(err) {
+				t.Errorf("excluded run performed a version probe: %v", err)
+			}
+			assertTimingStorageRemoved(t, dir)
+		})
+	}
+}
+
+func TestTimingRecoversAnExitAfterALostLaunchMarker(t *testing.T) {
+	timing := &invocationTiming{report: InvocationTiming{ID: "fixture"}}
+	report := []byte("CLI stderr\x1efixture start \x1efixture end 1700000000001\x1eafter")
+	stderr := timing.readClock(report)
+	if got := string(stderr); got != "CLI stderr\x1efixture start after" {
+		t.Errorf("remaining stderr = %q", got)
+	}
+	if !timing.report.Session.StartedAt.IsZero() || !timing.report.Session.EndedAt.Equal(time.UnixMilli(1700000000001)) {
+		t.Errorf("independent boundaries = %+v", timing.report.Session)
+	}
+}
+
+func TestTimingCodexKeepsUnverifiedVersionUnknown(t *testing.T) {
+	bin := agenttest.Script(t, "codex", `
+if [ "$1" = --version ]; then echo 'codex-cli 0.162.2'; exit; fi
+`+codexAppServerHandshake("thread-abc", "turn-1")+
+		"cat <<'RECORDED'\n"+strings.Join(codexRecordedTurn, "\n")+"\nRECORDED\ncat >/dev/null\n")
+	r := Runner{CodexBin: bin, SessionsDir: realTempDir(t)}
+	var report InvocationTiming
+	req := grantAll(Request{Name: "unsupported-version", Workspace: fakeWorkspace{dir: realTempDir(t)},
+		Profile: codexRole("gpt-5"), OnTiming: func(value InvocationTiming) { report = value }})
+	res, err := r.Run(t.Context(), req)
+	if err != nil || res == nil || res.IsError {
+		t.Fatalf("run = %+v, %v", res, err)
+	}
+	assertTimingSession(t, report, AgentCodex, TimingHost, "0.162.2", TimingSucceeded)
+	if !slices.Contains(report.ModelCoverage.Reasons, TimingUnsupportedVersion) ||
+		report.ModelCoverage.Level != TimingUnknown || report.ToolCoverage.Level != TimingUnknown || len(report.Calls) != 0 {
+		t.Errorf("unsupported version produced call timing: %+v", report)
+	}
 }

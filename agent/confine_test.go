@@ -30,10 +30,17 @@ func (f *fakeConfiner) Check(c Confinement) error {
 }
 
 func (f *fakeConfiner) Start(cmd *exec.Cmd, c Confinement) error {
+	return f.startTimed(cmd, c, nil)
+}
+
+func (f *fakeConfiner) startTimed(cmd *exec.Cmd, c Confinement, timing *invocationTiming) error {
 	if f.start != nil {
 		return f.start
 	}
 	f.started = append(f.started, c)
+	if timing != nil {
+		return timing.startDirect(cmd)
+	}
 	return cmd.Start()
 }
 

@@ -286,8 +286,9 @@ type Runner struct {
 	// work with: the host environment its sbx commands run in is stripped of
 	// agent credentials (hostEnv), and its sandbox is given the call's empty
 	// directory alone (r.boundary).
-	completing bool
-	timing     *invocationTiming
+	completing          bool
+	timing              *invocationTiming
+	privateClaudeTiming func(context.Context, *sandbox) (*claudeTiming, []envVar)
 	// Stream, when set, receives every stream-json line (debug output).
 	Stream io.Writer
 	Logger *slog.Logger
@@ -380,8 +381,10 @@ func (r *Runner) runTurn(ctx context.Context, req Request, kind turnKind) (resul
 	paths := sessionPaths{dir: sessionDir, systemPrompt: systemPromptPath, prompt: promptPath, restricted: restricted, completion: kind.completion, skillRoots: new([]string)}
 	paths.mcp = maps.Clone(req.Profile.MCP)
 	if req.OnTiming != nil {
-		r.timing = newInvocationTiming(be.Name, req.Profile)
-		defer func() { r.timing.finish(req.OnTiming, result, runErr) }()
+		r.timing = newInvocationTiming(be.Name, req.Profile, turn)
+		if r.timing != nil {
+			defer func() { r.timing.finish(req.OnTiming, result, runErr) }()
+		}
 	}
 	var box box
 	startupBegan := time.Now()
@@ -426,7 +429,7 @@ func (r *Runner) runTurn(ctx context.Context, req Request, kind turnKind) (resul
 	}
 	if r.timing != nil {
 		sbx, _ := box.(*sandbox)
-		extra = append(extra, r.timing.prepare(ctx, paths, sbx, bin, environmentWith(env, extra))...)
+		extra = append(extra, r.timing.prepare(ctx, paths, sbx, bin, environmentWith(env, extra), r.privateClaudeTiming)...)
 		if sbx != nil {
 			sbx.timing = r.timing
 		}
@@ -557,6 +560,9 @@ func (r *Runner) runTurn(ctx context.Context, req Request, kind turnKind) (resul
 	// A confined turn is started by what confines it, and by nothing else:
 	// a confiner that cannot enforce the turn leaves it unstarted.
 	start := cmd.Start
+	if r.timing != nil && box == nil && turn.Confinement == nil {
+		start = func() error { return r.timing.startDirect(cmd) }
+	}
 	if box == nil && turn.Confinement != nil {
 		confinement, err := turn.Confinement.withExecutable(bin)
 		if err == nil && r.held != nil {
@@ -570,6 +576,11 @@ func (r *Runner) runTurn(ctx context.Context, req Request, kind turnKind) (resul
 			confiner = platformConfiner()
 		}
 		start = func() error { return confiner.Start(cmd, confinement) }
+		if timed, ok := confiner.(interface {
+			startTimed(*exec.Cmd, Confinement, *invocationTiming) error
+		}); ok && r.timing != nil {
+			start = func() error { return timed.startTimed(cmd, confinement, r.timing) }
+		}
 	}
 
 	if cs := kind.completion; cs != nil {
@@ -580,23 +591,11 @@ func (r *Runner) runTurn(ctx context.Context, req Request, kind turnKind) (resul
 		cs.turnBegan = time.Now()
 	}
 	r.Logger.Info("session start", "session", req.Name, "role", req.Profile.Name, "agent", req.Profile.Agent, "model", req.Profile.Model, "sandbox", req.Profile.Sandbox, "confined", turn.Confinement != nil, "dir", req.workDir())
-	var launch time.Time
-	if r.timing != nil && box == nil && turn.Confinement == nil {
-		launch = time.Now().UTC()
-	}
 	if err := start(); err != nil {
 		return nil, fmt.Errorf("start %s: %w", filepath.Base(bin), err)
 	}
 	if r.timing != nil {
-		if box == nil {
-			r.timing.started = true
-			if launch.IsZero() {
-				launch = time.Now().UTC()
-			}
-			r.timing.report.Session.StartedAt = launch
-		} else if req.Profile.Sandbox == SandboxContainer {
-			r.timing.started = true
-		}
+		r.timing.dispatched = true
 	}
 	// Record the pid so orphan cleanup can find the session after a crash.
 	if err := procs.WritePID(sessionDir, cmd.Process.Pid); err != nil {
@@ -621,12 +620,12 @@ func (r *Runner) runTurn(ctx context.Context, req Request, kind turnKind) (resul
 		final, limit, scanErr = be.impl.consume(r, stdout, transcript, cost, usage)
 	}
 	waitErr := cmd.Wait()
-	if r.timing != nil && box == nil && cmd.ProcessState != nil {
-		r.timing.report.Session.EndedAt = time.Now().UTC()
-	}
 	res.Duration = time.Since(started)
-	if r.timing != nil && req.Profile.Sandbox == SandboxSbx {
-		stderr = *bytes.NewBuffer(r.timing.sandboxClock(stderr.Bytes(), waitErr == nil))
+	if r.timing != nil {
+		if r.timing.exit != nil {
+			r.timing.report.Session.EndedAt = <-r.timing.exit
+		}
+		stderr = *bytes.NewBuffer(r.timing.readClock(stderr.Bytes()))
 	}
 	if cs := kind.completion; cs != nil {
 		cs.turn = time.Since(cs.turnBegan)

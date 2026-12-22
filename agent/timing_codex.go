@@ -5,10 +5,16 @@ import (
 	"cmp"
 	"encoding/json"
 	"io"
+	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 )
+
+func codexTimingVersion(version string) bool {
+	return version == "0.136.0" || version == "0.162.1"
+}
 
 const (
 	codexTraceLimit  = 32 << 20
@@ -28,7 +34,6 @@ type codexItemTiming struct {
 	duration *int64
 	outcome  TimingOutcome
 	refused  bool
-	command  bool
 }
 
 type codexTiming struct {
@@ -53,10 +58,6 @@ func (t *codexTiming) notification(l codexRPCLine) {
 				Type     string `json:"type"`
 				Status   string `json:"status"`
 				Duration *int64 `json:"durationMs"`
-				Success  *bool  `json:"success"`
-				Error    *struct {
-					Message string `json:"message"`
-				} `json:"error"`
 			} `json:"item"`
 		}
 		if json.Unmarshal(l.Params, &p) != nil || p.Item.ID == "" || p.Thread == "" || p.Turn == "" {
@@ -69,33 +70,22 @@ func (t *codexTiming) notification(l codexRPCLine) {
 		}
 		switch p.Item.Type {
 		case "commandExecution":
-			item.command = true
-		case "dynamicToolCall", "fileChange":
+		case "fileChange":
+			item.duration = nil
 		case "mcpToolCall":
 			item.kind = TimingMCPTool
 		default:
 			return
 		}
 		item.refused = p.Item.Status == "declined"
-		if p.Item.Error != nil {
-			switch p.Item.Error.Message {
-			case "MCP tool call requires approval, but approval policy is never", "MCP tool call was rejected", "rejected by user":
-				item.refused = true
-			}
-		}
-		if p.Item.Success != nil {
-			item.outcome = TimingFailed
-			if *p.Item.Success {
-				item.outcome = TimingSucceeded
-			}
-		}
 		if t.items == nil {
 			t.items = make(map[codexItemKey]codexItemTiming)
 		}
 		key := codexItemKey{codexScope{p.Thread, p.Turn}, p.Item.ID}
-		if len(t.items) >= codexRecordLimit {
+		previous, exists := t.items[key]
+		if !exists && len(t.items) >= codexRecordLimit {
 			t.incomplete = true
-		} else if previous, ok := t.items[key]; !ok || item.refused || previous.duration == nil && !previous.refused {
+		} else if !exists || item.refused || !previous.refused && !previous.hasDuration() && l.Method == "item/completed" {
 			t.items[key] = item
 		}
 	case "turn/completed":
@@ -131,6 +121,7 @@ type codexRawEvent struct {
 	Rollout  string `json:"rollout_id"`
 	Thread   string `json:"thread_id"`
 	Turn     string `json:"codex_turn_id"`
+	runtime  codexRuntimeEvidence
 	Payload  struct {
 		Type       string `json:"type"`
 		Root       string `json:"root_thread_id"`
@@ -145,7 +136,14 @@ type codexRawEvent struct {
 		Kind       struct {
 			Type string `json:"type"`
 		} `json:"kind"`
-		Status string `json:"status"`
+		Status  string `json:"status"`
+		Runtime struct {
+			ID   string `json:"raw_payload_id"`
+			Path string `json:"path"`
+			Kind struct {
+				Type string `json:"type"`
+			} `json:"kind"`
+		} `json:"runtime_payload"`
 	} `json:"payload"`
 }
 
@@ -166,7 +164,10 @@ type codexRollout struct {
 	incomplete bool
 }
 
-func (t *codexTiming) readRollout(storage *timingStorage) {
+func (t *codexTiming) readRollout(storage *timingStorage, version string) {
+	if !codexTimingVersion(version) {
+		return
+	}
 	names, err := storage.dir.Readdirnames(65)
 	if err != nil && err != io.EOF || len(names) > 64 {
 		t.incomplete = true
@@ -182,8 +183,8 @@ func (t *codexTiming) readRollout(storage *timingStorage) {
 			continue
 		}
 		f := openTimingFile(dir, "trace.jsonl", false)
-		_ = dir.Close()
 		if f == nil {
+			_ = dir.Close()
 			t.incomplete = true
 			continue
 		}
@@ -195,9 +196,15 @@ func (t *codexTiming) readRollout(storage *timingStorage) {
 			if t.rollout != nil {
 				t.incomplete = true
 			} else {
+				payloads := openTimingFile(dir, "payloads", true)
+				if payloads != nil {
+					rollout.readToolRuntime(payloads, &budget, version)
+					_ = payloads.Close()
+				}
 				t.rollout = &rollout
 			}
 		}
+		_ = dir.Close()
 		if budget == 0 {
 			t.incomplete = true
 			break
@@ -266,32 +273,121 @@ func readCodexRollout(input io.Reader) codexRollout {
 	return rollout
 }
 
-type codexRuntimeTool struct {
-	scope   codexScope
-	id      string
-	aliases []string
-	kind    TimingKind
-	outcome TimingOutcome
-	calls   []CallTiming
+type codexRuntimeEvidence struct {
+	kind     TimingKind
+	at       time.Time
+	duration *int64
+	outcome  TimingOutcome
+	skipped  bool
 }
 
-func (tool *codexRuntimeTool) record(at time.Time, start bool, outcome TimingOutcome) {
-	for _, call := range tool.calls {
-		if start && !at.IsZero() && call.Interval.StartedAt.Equal(at) ||
-			!start && !at.IsZero() && call.Interval.EndedAt.Equal(at) {
-			return
+func (r *codexRollout) readToolRuntime(payloads *os.File, budget *int64, version string) {
+	for i := range r.events {
+		event := &r.events[i]
+		if event.Payload.Type != "tool_call_runtime_started" && event.Payload.Type != "tool_call_runtime_ended" {
+			continue
+		}
+		event.runtime = event.readToolRuntime(payloads, budget, version)
+	}
+}
+
+// The raw runtime label covers several legacy protocol events. The bundle's
+// payload identifies the producer in both supported versions. Read the
+// allowlisted metadata from that payload, within the same bundle budget.
+func (e codexRawEvent) readToolRuntime(payloads *os.File, budget *int64, version string) codexRuntimeEvidence {
+	var evidence codexRuntimeEvidence
+	ref := e.Payload.Runtime
+	ordinal, ok := strings.CutPrefix(ref.ID, "raw_payload:")
+	n, err := strconv.ParseUint(ordinal, 10, 64)
+	if !ok || err != nil || n == 0 || ref.Kind.Type != "tool_runtime_event" || *budget == 0 {
+		return evidence
+	}
+	name := strconv.FormatUint(n, 10) + ".json"
+	if ref.Path != "payloads/"+name {
+		return evidence
+	}
+	f := openTimingFile(payloads, name, false)
+	if f == nil {
+		return evidence
+	}
+	defer f.Close()
+	limit := min(*budget, codexLineLimit)
+	raw, err := io.ReadAll(io.LimitReader(f, limit))
+	*budget -= int64(len(raw))
+	if err != nil || int64(len(raw)) == limit {
+		return evidence
+	}
+	var p struct {
+		Call         string    `json:"call_id"`
+		Turn         string    `json:"turn_id"`
+		Source       string    `json:"source"`
+		Process      string    `json:"process_id"`
+		Status       string    `json:"status"`
+		Start        int64     `json:"started_at_ms"`
+		End          int64     `json:"completed_at_ms"`
+		Invocation   *struct{} `json:"invocation"`
+		Sender       string    `json:"sender_thread_id"`
+		AutoApproved *bool     `json:"auto_approved"`
+		Success      *bool     `json:"success"`
+		Duration     *struct {
+			Seconds int64 `json:"secs"`
+			Nanos   int64 `json:"nanos"`
+		} `json:"duration"`
+	}
+	if json.Unmarshal(raw, &p) != nil || p.Call == "" || p.Call != e.Payload.Tool ||
+		p.Turn != "" && p.Turn != e.scope().turn {
+		return evidence
+	}
+	start := e.Payload.Type == "tool_call_runtime_started"
+	evidence.outcome = codexTimingOutcome(e.Payload.Status)
+	var positive bool
+	if d := p.Duration; d != nil && d.Seconds >= 0 && d.Seconds <= int64((1<<63-1)/time.Second) && d.Nanos >= 0 && d.Nanos < int64(time.Second) {
+		ms := d.Seconds*1000 + d.Nanos/int64(time.Millisecond)
+		evidence.duration = durationMS(&ms)
+		positive = d.Seconds != 0 || d.Nanos != 0
+	}
+	switch {
+	case p.Invocation != nil:
+		// MCP compatibility begin precedes approval. The end is emitted
+		// after completion handling, even for skipped approvals.
+		evidence.kind = TimingMCPTool
+		evidence.skipped = !start && !positive && evidence.outcome != TimingSucceeded
+	case p.Source == "agent" || p.Source == "unified_exec_startup" || p.Source == "unified_exec_interaction":
+		evidence.kind = TimingNativeTool
+		evidence.skipped = p.Status == "declined" || !start && !positive && evidence.outcome != TimingSucceeded
+		if !start && !evidence.skipped && version == "0.136.0" {
+			// 0.136.0 emits ExecCommandEnd from the runtime. In 0.162.1
+			// legacy_events.rs copies completed_at_ms from the item.
+			evidence.at = milliseconds(p.End)
+		} else if start && p.Process != "" && p.Source == "unified_exec_startup" {
+			// process_manager.rs emits this marker after opening the
+			// process and just before starting the runtime duration clock.
+			evidence.at = milliseconds(p.Start)
+		}
+	case p.Sender != "":
+		// The collab runtime events carry a sender and a call ID.
+		evidence.kind = TimingNativeTool
+		evidence.at = milliseconds(e.WallTime)
+	case start && p.AutoApproved != nil:
+		evidence.kind = TimingNativeTool
+		if *p.AutoApproved {
+			evidence.at = milliseconds(e.WallTime)
+		}
+	case !start && p.Success != nil:
+		evidence.kind = TimingNativeTool
+		evidence.skipped = p.Status == "declined"
+		if !evidence.skipped {
+			evidence.at = milliseconds(e.WallTime)
 		}
 	}
-	if start || len(tool.calls) == 0 || !tool.calls[len(tool.calls)-1].Interval.EndedAt.IsZero() {
-		tool.calls = append(tool.calls, CallTiming{})
-	}
-	call := &tool.calls[len(tool.calls)-1]
-	if start {
-		call.Interval.StartedAt = at
-	} else {
-		call.Interval.EndedAt = at
-		call.Outcome = outcome
-	}
+	return evidence
+}
+
+type codexRuntimeTool struct {
+	aliases    []string
+	mcp        bool
+	dispatched bool
+	runtime    []codexRawEvent
 }
 
 type codexModelKey struct {
@@ -300,6 +396,9 @@ type codexModelKey struct {
 }
 
 func (t *codexTiming) collect(inv *invocationTiming) ([]TimingReason, []TimingReason) {
+	if !codexTimingVersion(inv.report.Version) {
+		return nil, nil
+	}
 	var model, tool []TimingReason
 	allowed := make(map[codexScope]bool)
 	if t.scope.thread != "" && t.scope.turn != "" {
@@ -313,8 +412,7 @@ func (t *codexTiming) collect(inv *invocationTiming) ([]TimingReason, []TimingRe
 		model, tool = t.rollout.collect(t, inv, allowed, matched)
 	}
 	for key, item := range t.items {
-		if !allowed[key.codexScope] || matched[key] || item.refused || item.duration == nil ||
-			(*item.duration == 0 && item.outcome != TimingSucceeded) {
+		if !allowed[key.codexScope] || matched[key] || !item.hasDuration() {
 			continue
 		}
 		inv.addCall(CallTiming{Kind: item.kind, ReportedDurationMS: item.duration, Outcome: item.outcome}, false)
@@ -406,60 +504,72 @@ func (r *codexRollout) collect(t *codexTiming, inv *invocationTiming, allowed ma
 				if call.Interval.StartedAt.IsZero() {
 					call.Interval.StartedAt = at
 				}
-			case "inference_completed", "compaction_request_completed":
-				call.Interval.EndedAt, call.Outcome = at, TimingSucceeded
-			case "inference_failed", "compaction_request_failed":
-				call.Interval.EndedAt, call.Outcome = at, TimingFailed
-			case "inference_cancelled":
-				call.Interval.EndedAt, call.Outcome = at, TimingCancelled
+			default:
+				if call.Interval.EndedAt.IsZero() {
+					call.Interval.EndedAt = at
+					switch p.Type {
+					case "inference_completed", "compaction_request_completed":
+						call.Outcome = TimingSucceeded
+					case "inference_failed", "compaction_request_failed":
+						call.Outcome = TimingFailed
+					case "inference_cancelled":
+						call.Outcome = TimingCancelled
+					}
+				}
 			}
-		case "tool_call_started", "tool_call_ended", "tool_call_runtime_started", "tool_call_runtime_ended":
+		case "tool_call_started", "tool_call_runtime_started", "tool_call_runtime_ended":
 			if p.Tool == "" {
 				continue
 			}
 			key := codexItemKey{s, p.Tool}
 			call := tools[key]
 			if call == nil {
-				call = &codexRuntimeTool{scope: s, id: p.Tool, kind: TimingUnclassifiedTool}
+				call = &codexRuntimeTool{}
 				tools[key] = call
 				toolOrder = append(toolOrder, key)
 			}
-			switch p.Type {
-			case "tool_call_started":
-				call.aliases = []string{p.ModelCall, p.CodeTool}
-				switch p.Kind.Type {
-				case "mcp":
-					call.kind = TimingMCPTool
-				case "exec_command", "write_stdin", "apply_patch", "web", "image_generation",
-					"spawn_agent", "assign_agent_task", "send_message", "wait_agent", "close_agent":
-					call.kind = TimingNativeTool
-				}
-			case "tool_call_ended":
-				call.outcome = codexTimingOutcome(p.Status)
-			default:
-				call.record(at, p.Type == "tool_call_runtime_started", codexTimingOutcome(p.Status))
+			if p.Type == "tool_call_started" {
+				call.dispatched = true
+				call.aliases = []string{p.CodeTool, p.ModelCall}
+				call.mcp = call.mcp || p.Kind.Type == "mcp"
+			} else {
+				call.runtime = append(call.runtime, event)
 			}
 		}
 	}
 	for _, key := range modelOrder {
 		inv.addCall(*models[key], false)
 	}
+	aliases := make(map[codexItemKey]codexItemKey)
 	for _, key := range toolOrder {
 		call := tools[key]
-		ids := append([]string{call.id}, call.aliases...)
-		for _, id := range ids {
-			if aliases := correlations[id]; len(aliases) != 0 {
-				call.kind = TimingMCPTool
-				call.aliases = append(call.aliases, aliases...)
-				if len(call.calls) == 0 {
-					// The bridge ID is assigned at the backend, after
-					// approval. It proves a call reached the backend,
-					// while supplying neither execution boundary.
-					call.calls = append(call.calls, CallTiming{})
-				}
+		for _, id := range call.aliases {
+			if id == "" || id == key.id {
+				continue
+			}
+			alias := codexItemKey{key.codexScope, id}
+			if distinct := tools[alias]; distinct != nil && distinct.dispatched {
+				continue
+			}
+			if previous, ok := aliases[alias]; ok && previous != key {
+				aliases[alias] = codexItemKey{}
+			} else {
+				aliases[alias] = key
 			}
 		}
-		call.collect(t, inv, matched)
+	}
+	for _, key := range toolOrder {
+		call := tools[key]
+		if canonical := aliases[key]; canonical.id != "" && !call.dispatched {
+			tools[canonical].runtime = append(tools[canonical].runtime, call.runtime...)
+			delete(tools, key)
+		}
+	}
+	for _, key := range toolOrder {
+		call := tools[key]
+		if call != nil && !call.collect(t, key, aliases, correlations, inv, matched) {
+			tool = append(tool, TimingIncompleteSource)
+		}
 	}
 	if r.incomplete || !closed {
 		model = append(model, TimingIncompleteSource)
@@ -468,48 +578,113 @@ func (r *codexRollout) collect(t *codexTiming, inv *invocationTiming, allowed ma
 	return model, tool
 }
 
-func (tool *codexRuntimeTool) collect(t *codexTiming, inv *invocationTiming, matched map[codexItemKey]bool) {
-	if len(tool.calls) == 0 {
-		return
+func (item codexItemTiming) hasDuration() bool {
+	return !item.refused && item.duration != nil && (*item.duration > 0 || item.outcome == TimingSucceeded)
+}
+
+func (tool *codexRuntimeTool) collect(t *codexTiming, key codexItemKey, aliases map[codexItemKey]codexItemKey,
+	correlations map[string][]string, inv *invocationTiming, matched map[codexItemKey]bool) bool {
+	ids := []string{key.id}
+	for _, id := range tool.aliases {
+		if alias := aliases[codexItemKey{key.codexScope, id}]; alias == key && !slices.Contains(ids, id) {
+			ids = append(ids, id)
+		}
 	}
-	var evidence codexItemTiming
-	for _, id := range append([]string{tool.id}, tool.aliases...) {
-		key := codexItemKey{tool.scope, id}
-		if item, ok := t.items[key]; ok {
-			matched[key] = true
-			if evidence.kind == "" || item.refused || evidence.duration == nil && !evidence.refused {
-				evidence = item
+	for _, id := range ids {
+		if bridge := correlations[id]; len(bridge) != 0 {
+			tool.mcp = true
+			ids = append(ids, bridge...)
+		}
+	}
+	var item codexItemTiming
+	for _, id := range ids {
+		itemKey := codexItemKey{key.codexScope, id}
+		if found, ok := t.items[itemKey]; ok && !matched[itemKey] {
+			matched[itemKey] = true
+			tool.mcp = tool.mcp || found.kind == TimingMCPTool
+			if item.kind == "" || found.refused || !item.refused && !item.hasDuration() && found.hasDuration() {
+				item = found
 			}
 		}
 	}
-	if evidence.refused {
-		return
+	if item.refused {
+		return true
 	}
-	if evidence.kind != "" {
-		tool.kind = evidence.kind
+	for _, event := range tool.runtime {
+		tool.mcp = tool.mcp || event.runtime.kind == TimingMCPTool
 	}
-	for _, call := range tool.calls {
-		if call.Outcome == TimingCancelled && call.Interval.StartedAt.IsZero() {
-			// A declined execution can generate a terminal event without
-			// ever reaching the runtime start boundary.
-			continue
+	slices.SortFunc(tool.runtime, func(a, b codexRawEvent) int { return cmp.Compare(a.Seq, b.Seq) })
+	valid := true
+	var pending CallTiming
+	var mcp CallTiming
+	var calls []CallTiming
+	seen := make(map[string]bool)
+	for _, event := range tool.runtime {
+		e := event.runtime
+		if id := event.Payload.Runtime.ID; id != "" {
+			if seen[id] {
+				continue
+			}
+			seen[id] = true
 		}
-		call.Kind = tool.kind
-		if len(tool.calls) == 1 {
-			call.ReportedDurationMS = evidence.duration
-			if call.Outcome == "" {
-				call.Outcome = evidence.outcome
-				if call.Outcome == "" {
-					call.Outcome = tool.outcome
-				}
+		switch {
+		case e.kind == "":
+			valid = false
+		case e.skipped:
+			pending = CallTiming{}
+		case tool.mcp && e.kind == TimingMCPTool && e.duration != nil:
+			if mcp.ReportedDurationMS == nil {
+				mcp = CallTiming{Kind: TimingMCPTool, ReportedDurationMS: e.duration, Outcome: e.outcome}
 			}
-			// ExecCommandEnd supplies wall_time for the same execution
-			// represented by commandExecution.durationMs. Item timestamps
-			// are lifecycle observations and cannot anchor execution.
-			if call.Interval.StartedAt.IsZero() && !call.Interval.EndedAt.IsZero() && evidence.command && evidence.duration != nil {
-				call.Interval.StartedAt = call.Interval.EndedAt.Add(-time.Duration(*evidence.duration) * time.Millisecond)
+		case !tool.mcp && e.kind == TimingNativeTool && event.Payload.Type == "tool_call_runtime_started":
+			if !pending.Interval.StartedAt.IsZero() && !pending.Interval.StartedAt.Equal(e.at) {
+				calls = append(calls, pending)
 			}
+			pending = CallTiming{Kind: TimingNativeTool, Interval: TimingInterval{StartedAt: e.at}}
+		case !tool.mcp && e.kind == TimingNativeTool:
+			if !e.at.IsZero() || e.duration != nil || !pending.Interval.StartedAt.IsZero() {
+				pending.Kind = TimingNativeTool
+				pending.Interval.EndedAt, pending.ReportedDurationMS, pending.Outcome = e.at, e.duration, e.outcome
+				calls = append(calls, pending)
+			}
+			pending = CallTiming{}
+		}
+	}
+	if !pending.Interval.StartedAt.IsZero() {
+		calls = append(calls, pending)
+	}
+	if mcp.ReportedDurationMS != nil {
+		calls = append(calls, mcp)
+	}
+	if len(calls) == 0 && item.hasDuration() {
+		calls = append(calls, CallTiming{Kind: item.kind, ReportedDurationMS: item.duration, Outcome: item.outcome})
+	}
+	seenIntervals := make(map[TimingInterval]bool)
+	for _, call := range calls {
+		if len(calls) == 1 && item.hasDuration() {
+			if call.ReportedDurationMS == nil {
+				call.ReportedDurationMS = item.duration
+			}
+			if item.outcome != "" {
+				call.Outcome = item.outcome
+			}
+		}
+		if call.Kind == TimingNativeTool && call.ReportedDurationMS != nil {
+			duration := time.Duration(*call.ReportedDurationMS) * time.Millisecond
+			switch {
+			case call.Interval.StartedAt.IsZero() && !call.Interval.EndedAt.IsZero():
+				call.Interval.StartedAt = call.Interval.EndedAt.Add(-duration)
+			case !call.Interval.StartedAt.IsZero() && call.Interval.EndedAt.IsZero():
+				call.Interval.EndedAt = call.Interval.StartedAt.Add(duration)
+			}
+		}
+		if call.Interval.established() {
+			if seenIntervals[call.Interval] {
+				continue
+			}
+			seenIntervals[call.Interval] = true
 		}
 		inv.addCall(call, false)
 	}
+	return valid
 }

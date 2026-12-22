@@ -65,7 +65,8 @@ func needLandlock(t *testing.T) {
 // able to do, and a few things it must, and writes what happened into out.
 func probeScript(t *testing.T, l confinedLayout, out string) string {
 	t.Helper()
-	body := `cat >/dev/null
+	body := `if [ "$1" = --version ]; then echo '2.1.353 (Claude Code)'; exit; fi
+cat >/dev/null
 probe() {
   name="$1"; shift
   if "$@" >/dev/null 2>&1; then echo "$name allowed"; else echo "$name denied"; fi >> {out}/probes.txt
@@ -329,10 +330,15 @@ func TestLandlockEnforcesWhatASessionReports(t *testing.T) {
 		}
 	}
 
-	res, err := s.Run(context.Background(), Request{Workspace: vcs.Directory(l.work), SessionDir: l.session, Profile: Profile{Name: "reviewer"}})
+	var timing InvocationTiming
+	res, err := s.Run(context.Background(), Request{
+		Workspace: vcs.Directory(l.work), SessionDir: l.session, Profile: Profile{Name: "reviewer"},
+		OnTiming: func(report InvocationTiming) { timing = report },
+	})
 	if err != nil || res.IsError {
 		t.Fatalf("run: %+v, %v", res, err)
 	}
+	assertTimingSession(t, timing, AgentClaude, TimingConfinedHost, "2.1.353", TimingSucceeded)
 	got := probes(t, out)
 	t.Logf("probes: %v", got)
 	for probe, allowed := range said {

@@ -19,7 +19,6 @@ const (
 	TimingHost         TimingPlacement = "host"
 	TimingConfinedHost TimingPlacement = "confined_host"
 	TimingSbx          TimingPlacement = "sbx"
-	TimingContainer    TimingPlacement = "container"
 )
 
 // TimingInterval has independently observed UTC boundaries. When both are
@@ -107,21 +106,24 @@ type InvocationTiming struct {
 }
 
 type invocationTiming struct {
-	report  InvocationTiming
-	started bool
-	storage *timingStorage
-	claude  *claudeTiming
-	codex   *codexTiming
+	report     InvocationTiming
+	dispatched bool
+	execFailed bool
+	exit       <-chan time.Time
+	storage    *timingStorage
+	claude     *claudeTiming
+	codex      *codexTiming
 }
 
-func newInvocationTiming(backend string, profile Profile) *invocationTiming {
+func newInvocationTiming(backend string, profile Profile, turn *Turn) *invocationTiming {
+	if backend != AgentClaude && backend != AgentCodex || profile.Sandbox == SandboxContainer {
+		return nil
+	}
 	report := InvocationTiming{ID: randomHex(16), Backend: backend, Placement: TimingHost}
 	switch {
 	case profile.Sandbox == SandboxSbx:
 		report.Placement = TimingSbx
-	case profile.Sandbox == SandboxContainer:
-		report.Placement = TimingContainer
-	case profile.Confine:
+	case turn.Confinement != nil:
 		report.Placement = TimingConfinedHost
 	}
 	return &invocationTiming{report: report}
@@ -157,42 +159,34 @@ func timingVersionAtLeast(version string, major, minor, patch int) bool {
 	return true
 }
 
-func (t *invocationTiming) prepare(ctx context.Context, paths sessionPaths, sbx *sandbox, bin string, env []string) []envVar {
+func (t *invocationTiming) prepare(ctx context.Context, paths sessionPaths, sbx *sandbox, bin string, env []string,
+	privateClaudeTiming func(context.Context, *sandbox) (*claudeTiming, []envVar)) []envVar {
 	probeCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
-	if t.report.Backend == AgentClaude || t.report.Backend == AgentCodex {
-		output, _ := paths.probe(probeCtx, bin, []string{"--version"}, nil, nil)
-		pattern := codexVersion
-		if t.report.Backend == AgentClaude {
-			pattern = claudeVersion
-		}
-		t.report.Version = timingVersion(pattern, string(output))
+	output, _ := paths.probe(probeCtx, bin, []string{"--version"}, nil, nil)
+	pattern := codexVersion
+	if t.report.Backend == AgentClaude {
+		pattern = claudeVersion
 	}
-	switch t.report.Backend {
-	case AgentClaude:
-		if !timingVersionAtLeast(t.report.Version, 2, 1, 321) || t.report.Placement == TimingContainer ||
-			claudeTimingConflict(env, sbx, probeCtx) {
+	t.report.Version = timingVersion(pattern, string(output))
+	if t.report.Backend == AgentClaude {
+		// Claude can refresh managed exporter and content settings at runtime.
+		// No production placement can establish both guarantees.
+		if privateClaudeTiming == nil || !timingVersionAtLeast(t.report.Version, 2, 1, 321) {
 			return nil
 		}
 		var vars []envVar
-		t.claude, vars = startClaudeTiming(probeCtx, sbx)
+		t.claude, vars = privateClaudeTiming(probeCtx, sbx)
 		return vars
-	case AgentCodex:
-		t.codex = &codexTiming{}
-		if t.report.Placement != TimingContainer && timingVersionAtLeast(t.report.Version, 0, 136, 0) &&
-			!hasTimingEnv(env, "CODEX_ROLLOUT_TRACE_ROOT") {
-			t.storage = newTimingStorage(paths, sbx, t.report.ID)
-		}
-		if t.storage != nil {
-			if sbx != nil {
-				// The wrapper reads the host's marker before enabling rollout
-				// tracing and removes its private variables from the agent's env.
-				return []envVar{{"AGENTCORE_TIMING_ROLLOUT", t.storage.path}, {"AGENTCORE_TIMING_MARKER", t.report.ID}}
-			}
-			return []envVar{{"CODEX_ROLLOUT_TRACE_ROOT", t.storage.path}}
-		}
 	}
-	return nil
+	t.codex = &codexTiming{}
+	if codexTimingVersion(t.report.Version) && !hasTimingEnv(env, "CODEX_ROLLOUT_TRACE_ROOT") {
+		t.storage = newTimingStorage(paths, sbx, t.report.ID)
+	}
+	if t.storage == nil || sbx != nil {
+		return nil
+	}
+	return []envVar{{"CODEX_ROLLOUT_TRACE_ROOT", t.storage.path}}
 }
 
 func hasTimingEnv(env []string, name string) bool {
@@ -202,15 +196,15 @@ func hasTimingEnv(env []string, name string) bool {
 func (t *invocationTiming) finish(callback func(InvocationTiming), result *Result, runErr error) {
 	var cleanupErr error
 	if t.storage != nil {
-		if t.started && t.codex != nil {
-			t.codex.readRollout(t.storage)
+		if t.dispatched && !t.execFailed && t.codex != nil {
+			t.codex.readRollout(t.storage, t.report.Version)
 		}
 		cleanupErr = t.storage.close()
 	}
 	if t.claude != nil {
 		t.claude.close()
 	}
-	if !t.started {
+	if !t.dispatched || t.execFailed {
 		return
 	}
 	switch {
@@ -229,9 +223,6 @@ func (t *invocationTiming) finish(callback func(InvocationTiming), result *Resul
 	t.report.SessionCoverage = TimingCoverage{Level: TimingComplete}
 	if !t.report.Session.established() {
 		t.report.SessionCoverage = TimingCoverage{Level: TimingUnknown, Reasons: []TimingReason{TimingMissingBoundary}}
-		if !t.report.Session.StartedAt.IsZero() && !t.report.Session.EndedAt.IsZero() {
-			t.report.Session.EndedAt = time.Time{}
-		}
 	}
 	var model, tool []TimingReason
 	switch {
@@ -251,21 +242,12 @@ func (t *invocationTiming) finish(callback func(InvocationTiming), result *Resul
 	callback(t.report)
 }
 
-func (t *invocationTiming) sandboxClock(stderr []byte, exited bool) []byte {
-	started, interval, remaining := sandboxInterval(stderr, t.report.ID)
-	// A successful sbx exec can establish that the agent ran even when
-	// the client lost the clock markers.
-	t.started = t.started || started || exited
-	t.report.Session = interval
-	return remaining
-}
-
 func (t *invocationTiming) coverage(kind TimingKind, reasons []TimingReason) TimingCoverage {
 	coverage := TimingCoverage{Level: TimingUnknown}
 	if t.report.Version == "" {
 		reasons = append(reasons, TimingUnknownVersion)
 	} else if t.report.Backend == AgentClaude && !timingVersionAtLeast(t.report.Version, 2, 1, 321) ||
-		t.report.Backend == AgentCodex && !timingVersionAtLeast(t.report.Version, 0, 136, 0) {
+		t.report.Backend == AgentCodex && !codexTimingVersion(t.report.Version) {
 		reasons = append(reasons, TimingUnsupportedVersion)
 	}
 	for _, call := range t.report.Calls {

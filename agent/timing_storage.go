@@ -3,9 +3,11 @@ package agent
 import (
 	"bytes"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -40,58 +42,134 @@ func openTimingFile(dir *os.File, name string, directory bool) *os.File {
 	return os.NewFile(uintptr(fd), name)
 }
 
-// The wrapper keeps stdin attached to the foreground command. A forced
-// sandbox removal can leave only the launch marker. The client clock cannot
-// fill in the exit boundary in that case.
-const sandboxTimingScript = `
-clock=$AGENTCORE_TIMING_CLOCK
-if [ -n "${AGENTCORE_TIMING_ROLLOUT-}" ] &&
-   [ -z "${CODEX_ROLLOUT_TRACE_ROOT-}" ] &&
-   IFS= read -r marker < "$AGENTCORE_TIMING_ROLLOUT/marker" &&
-   [ "$marker" = "$AGENTCORE_TIMING_MARKER" ] &&
-   [ -w "$AGENTCORE_TIMING_ROLLOUT" ]; then
-    export CODEX_ROLLOUT_TRACE_ROOT="$AGENTCORE_TIMING_ROLLOUT"
-fi
-unset AGENTCORE_TIMING_ROLLOUT AGENTCORE_TIMING_MARKER AGENTCORE_TIMING_CLOCK
-if ! command -v "$1" >/dev/null 2>&1; then
-    exec "$@"
-fi
-stamp() {
-    now=$(date +%s%3N 2>/dev/null)
-    printf '\036%s %s %s\036' "$clock" "$1" "$now" >&2
+func (t *invocationTiming) startDirect(cmd *exec.Cmd) error {
+	launch := time.Now().UTC()
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	t.observeDirect(cmd, launch)
+	return nil
 }
-stamp start
-"$@"
-status=$?
-stamp end
-exit "$status"
+
+func (t *invocationTiming) observeDirect(cmd *exec.Cmd, launch time.Time) {
+	t.report.Session.StartedAt = launch
+	t.exit = observeProcessExit(cmd.Process.Pid)
+}
+
+func timingShellArgs(id, storage, bin string, args []string) []string {
+	return append([]string{"-c", timingShell, "agentcore-timing", timingSupervisor, id, storage, bin}, args...)
+}
+
+// The optional supervisor runs on the agent's clock, inside any existing
+// sandbox. Keep stdin, stdout, stderr and the process group attached to the CLI.
+const timingShell = `
+program=$1
+clock=$2
+rollout=$3
+shift 3
+if [ -n "$rollout" ] &&
+   [ -z "${CODEX_ROLLOUT_TRACE_ROOT-}" ] &&
+   IFS= read -r marker < "$rollout/marker" &&
+   [ "$marker" = "$clock" ] &&
+   [ -w "$rollout" ]; then
+    export CODEX_ROLLOUT_TRACE_ROOT="$rollout"
+fi
+if /usr/bin/python3 -I -S -c 'import subprocess, time; time.time_ns()' >/dev/null 2>&1; then
+    exec /usr/bin/python3 -I -S -c "$program" "$clock" "$@"
+fi
+exec "$@"
 `
 
-func sandboxInterval(stderr []byte, id string) (bool, TimingInterval, []byte) {
-	var i TimingInterval
-	var launched bool
-	prefix := []byte("\x1e" + id + " ")
+// The close-on-exec pipe distinguishes a failed exec from a CLI that exits
+// without printing anything. The supervisor waits while the client drains
+// output, so callbacks and descendant I/O do not determine the exit stamp.
+const timingSupervisor = `
+import errno
+import os
+import signal
+import subprocess
+import sys
+import threading
+import time
+
+clock, cli = sys.argv[1], sys.argv[2:]
+
+def stamp(kind, ms):
+    try:
+        os.write(2, f"\x1e{clock} {kind} {ms}\x1e".encode("ascii"))
+    except OSError:
+        pass
+
+started = time.time_ns() // 1_000_000
+try:
+    child = subprocess.Popen(cli)
+except OSError as error:
+    if error.errno in (errno.EAGAIN, errno.EMFILE, errno.ENFILE, errno.ENOMEM):
+        try:
+            os.execvp(cli[0], cli)
+        except OSError as direct_error:
+            error = direct_error
+    stamp("failed", 0)
+    print(f"{cli[0]}: {error.strerror}", file=sys.stderr)
+    sys.exit(127 if error.errno == errno.ENOENT else 126)
+
+# Observe exit even if the sandbox client is slow to drain stderr.
+writer = threading.Thread(target=stamp, args=("start", started))
+try:
+    writer.start()
+except RuntimeError:
+    writer = None
+status = child.wait()
+ended = time.time_ns() // 1_000_000
+if writer is not None:
+    writer.join()
+stamp("end", ended)
+if status < 0:
+    sig = -status
+    if sig not in (signal.SIGKILL, signal.SIGSTOP):
+        signal.signal(sig, signal.SIG_DFL)
+    os.kill(os.getpid(), sig)
+    sys.exit(128 + sig)
+sys.exit(status)
+`
+
+func (t *invocationTiming) readClock(stderr []byte) []byte {
+	prefix := []byte("\x1e" + t.report.ID + " ")
+	remaining := stderr[:0]
 	for {
 		start := bytes.Index(stderr, prefix)
 		if start < 0 {
-			break
+			return append(remaining, stderr...)
 		}
-		begin := start + len(prefix)
-		size := bytes.IndexByte(stderr[begin:], '\x1e')
-		if size < 0 || size > 32 {
-			break
+		remaining = append(remaining, stderr[:start]...)
+		record := stderr[start+len(prefix):]
+		end := bytes.IndexByte(record, '\x1e')
+		if end >= 0 && end <= 32 && t.observeMarker(string(record[:end])) {
+			stderr = record[end+1:]
+		} else {
+			// The delimiter could be the start of the next valid marker.
+			remaining = append(remaining, prefix...)
+			stderr = record
 		}
-		end := begin + size
-		label, value, _ := strings.Cut(string(stderr[begin:end]), " ")
-		ms, _ := strconv.ParseInt(value, 10, 64)
-		switch label {
-		case "start":
-			launched = true
-			i.StartedAt = milliseconds(ms)
-		case "end":
-			i.EndedAt = milliseconds(ms)
-		}
-		stderr = append(stderr[:start], stderr[end+1:]...)
 	}
-	return launched, i, stderr
+}
+
+func (t *invocationTiming) observeMarker(record string) bool {
+	label, value, _ := strings.Cut(record, " ")
+	ms, err := strconv.ParseInt(value, 10, 64)
+	if err != nil {
+		return false
+	}
+	at := milliseconds(ms)
+	switch {
+	case label == "start" && !at.IsZero():
+		t.report.Session.StartedAt = at
+	case label == "end" && !at.IsZero():
+		t.report.Session.EndedAt = at
+	case label == "failed" && ms == 0:
+		t.execFailed = true
+	default:
+		return false
+	}
+	return true
 }

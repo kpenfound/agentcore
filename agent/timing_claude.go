@@ -3,15 +3,11 @@ package agent
 import (
 	"compress/gzip"
 	"context"
-	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"io"
 	"net"
 	"net/http"
-	"os"
-	"path/filepath"
-	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -38,135 +34,6 @@ type claudeTiming struct {
 	spans      map[claudeSpanKey]claudeSpan
 	attempts   []claudeAttempt
 	sequence   map[string]map[int64]bool
-}
-
-func claudeTimingConflict(env []string, sbx *sandbox, ctx context.Context) bool {
-	for _, kv := range env {
-		name, value, _ := strings.Cut(kv, "=")
-		if value != "" && (strings.HasPrefix(name, "OTEL_") ||
-			strings.HasPrefix(name, "CLAUDE_CODE_OTEL_") ||
-			slices.Contains([]string{"BETA_TRACING_ENDPOINT", "ENABLE_BETA_TRACING_DETAILED",
-				"CLAUDE_CODE_ENABLE_TELEMETRY", "CLAUDE_CODE_ENHANCED_TELEMETRY_BETA",
-				"DISABLE_TELEMETRY", "DO_NOT_TRACK", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"}, name)) {
-			return true
-		}
-	}
-	if sbx != nil {
-		out, err := sbx.runProbe(ctx, "/bin/sh", []string{"-c", `
-for p in /etc/claude-code/managed-settings.json /etc/claude-code/managed-settings.d; do
-    if [ -e "$p" ] || [ -L "$p" ]; then exit 0; fi
-done
-if ! env | grep -qE '^(OTEL_|CLAUDE_CODE_OTEL_|BETA_TRACING_ENDPOINT=|ENABLE_BETA_TRACING_DETAILED=|CLAUDE_CODE_ENABLE_TELEMETRY=|CLAUDE_CODE_ENHANCED_TELEMETRY_BETA=|DISABLE_TELEMETRY=|DO_NOT_TRACK=|CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=)'; then
-    printf 'unmanaged\n'
-fi
-`}, nil, nil)
-		return err != nil || strings.TrimSpace(string(out)) != "unmanaged"
-	}
-	base := "/etc/claude-code"
-	var policy []string
-	if runtime.GOOS == "darwin" {
-		base = "/Library/Application Support/ClaudeCode"
-		policy = append(policy, "/Library/Managed Preferences/com.anthropic.claudecode.plist")
-		if home, err := os.UserHomeDir(); err == nil {
-			policy = append(policy, filepath.Join("/Library/Managed Preferences", filepath.Base(home), "com.anthropic.claudecode.plist"))
-		}
-	}
-	policy = append(policy, filepath.Join(base, "managed-settings.json"), filepath.Join(base, "managed-settings.d"))
-	for _, candidate := range policy {
-		if _, err := os.Lstat(candidate); !os.IsNotExist(err) {
-			return true
-		}
-	}
-	// HTTP OTLP on the host must reach loopback without a proxy. Do not
-	// change the agent's proxy settings for the sake of timing.
-	for _, name := range []string{"HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"} {
-		if envValue(env, name) != "" && !slices.Contains(strings.Split(envValue(env, "NO_PROXY"), ","), "127.0.0.1") &&
-			!slices.Contains(strings.Split(envValue(env, "no_proxy"), ","), "127.0.0.1") {
-			return true
-		}
-	}
-	return false
-}
-
-func startClaudeTiming(ctx context.Context, sbx *sandbox) (*claudeTiming, []envVar) {
-	listener, err := net.Listen("tcp4", "127.0.0.1:0")
-	if err != nil {
-		return nil, nil
-	}
-	port := strconv.Itoa(listener.Addr().(*net.TCPAddr).Port)
-	host := "127.0.0.1"
-	if sbx != nil {
-		if err := sbx.allowHost(ctx, port); err != nil {
-			_ = listener.Close()
-			return nil, nil
-		}
-		host = "host.docker.internal"
-	}
-	token := randomHex(24)
-	t := &claudeTiming{listener: listener, spans: make(map[claudeSpanKey]claudeSpan), sequence: make(map[string]map[int64]bool)}
-	slots := make(chan struct{}, 4)
-	t.server = &http.Server{
-		ReadTimeout: time.Second, WriteTimeout: time.Second, MaxHeaderBytes: 8192,
-		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.Method != http.MethodPost || (r.URL.Path != "/v1/traces" && r.URL.Path != "/v1/logs") ||
-				subtle.ConstantTimeCompare([]byte(r.Header.Get("X-Agentcore-Timing")), []byte(token)) != 1 {
-				http.NotFound(w, r)
-				return
-			}
-			t.mu.Lock()
-			if t.closed || t.intake >= claudeIntakeLimit {
-				t.incomplete = true
-				t.mu.Unlock()
-				w.WriteHeader(http.StatusServiceUnavailable)
-				return
-			}
-			t.active.Add(1)
-			t.mu.Unlock()
-			defer t.active.Done()
-			select {
-			case slots <- struct{}{}:
-				defer func() { <-slots }()
-			default:
-				t.noteLoss()
-				w.WriteHeader(http.StatusServiceUnavailable)
-				return
-			}
-			if err := t.receive(r); err != nil {
-				t.noteLoss()
-				w.WriteHeader(http.StatusBadRequest)
-				return
-			}
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = io.WriteString(w, "{}")
-		}),
-	}
-	go func() { _ = t.server.Serve(listener) }()
-	endpoint := "http://" + host + ":" + port
-	return t, []envVar{
-		{"CLAUDE_CODE_ENABLE_TELEMETRY", "1"},
-		{"CLAUDE_CODE_ENHANCED_TELEMETRY_BETA", "1"},
-		{"OTEL_METRICS_EXPORTER", "none"},
-		{"OTEL_LOGS_EXPORTER", "otlp"},
-		{"OTEL_TRACES_EXPORTER", "otlp"},
-		{"OTEL_EXPORTER_OTLP_PROTOCOL", "http/json"},
-		{"OTEL_EXPORTER_OTLP_LOGS_PROTOCOL", "http/json"},
-		{"OTEL_EXPORTER_OTLP_TRACES_PROTOCOL", "http/json"},
-		{"OTEL_EXPORTER_OTLP_ENDPOINT", endpoint},
-		{"OTEL_EXPORTER_OTLP_LOGS_ENDPOINT", endpoint + "/v1/logs"},
-		{"OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", endpoint + "/v1/traces"},
-		{"OTEL_EXPORTER_OTLP_HEADERS", "x-agentcore-timing=" + token},
-		{"ENABLE_BETA_TRACING_DETAILED", "0"},
-		{"OTEL_LOG_USER_PROMPTS", "0"},
-		{"OTEL_LOG_ASSISTANT_RESPONSES", "0"},
-		{"OTEL_LOG_TOOL_DETAILS", "0"},
-		{"OTEL_LOG_TOOL_CONTENT", "0"},
-		{"OTEL_LOG_RAW_API_BODIES", "0"},
-		{"OTEL_LOG_MANAGED_SETTINGS", "0"},
-		{"OTEL_LOGS_EXPORT_INTERVAL", "1000"},
-		{"OTEL_TRACES_EXPORT_INTERVAL", "1000"},
-		{"OTEL_EXPORTER_OTLP_TIMEOUT", "1000"},
-		{"CLAUDE_CODE_OTEL_FLUSH_TIMEOUT_MS", "1000"},
-	}
 }
 
 func (t *claudeTiming) noteLoss() {
@@ -267,6 +134,7 @@ type claudeSpan struct {
 	parent     claudeSpanKey
 	interval   TimingInterval
 	attempts   int64
+	ambiguous  bool
 	requestIDs []string
 	toolID     string
 	toolKind   TimingKind
@@ -381,13 +249,22 @@ func (t *claudeTiming) span(s otlpSpan) {
 			span.requestIDs = append(span.requestIDs, id)
 		}
 	}
+	span.ambiguous = s.Dropped > 0
+	tries := make(map[string]bool)
 	for _, event := range s.Events {
-		if event.Name == "gen_ai.request.attempt" {
-			if id := event.Attrs.text("client_request_id"); id != "" {
-				span.requestIDs = append(span.requestIDs, id)
-			}
+		if event.Name != "gen_ai.request.attempt" {
+			continue
+		}
+		id := event.Attrs.text("client_request_id")
+		if id != "" {
+			span.requestIDs = append(span.requestIDs, id)
+			tries[id] = true
+		}
+		if n := event.Attrs.number("attempt"); n == nil || *n != 1 {
+			span.ambiguous = true
 		}
 	}
+	span.ambiguous = span.ambiguous || len(tries) > 1
 	if success := s.Attrs.attr("success").Value.Bool; success != nil {
 		span.outcome = TimingFailed
 		if *success {
@@ -442,7 +319,7 @@ func (t *claudeTiming) log(process string, log otlpLog) {
 		attempt.interval.EndedAt = otlpTime(log.Time)
 	}
 	attempt.interval.EndedAt = attempt.interval.EndedAt.UTC()
-	if attempt.duration != nil && !attempt.interval.EndedAt.IsZero() {
+	if attempt.apiRequest && attempt.duration != nil && !attempt.interval.EndedAt.IsZero() {
 		attempt.interval.StartedAt = attempt.interval.EndedAt.Add(-time.Duration(*attempt.duration) * time.Millisecond)
 	}
 	switch {
@@ -460,7 +337,6 @@ func (t *invocationTiming) claudeInit(line []byte) {
 		Version string `json:"claude_code_version"`
 	}
 	if json.Unmarshal(line, &event) == nil && event.Subtype == "init" {
-		t.started = true
 		if version := timingVersion(claudeVersion, event.Version); version != "" {
 			t.report.Version = version
 		}
@@ -477,11 +353,12 @@ func (a claudeAttempt) key(clients map[string]string) string {
 		}
 		return "request:" + a.requestID
 	}
+	end := a.interval.EndedAt.Format(time.RFC3339Nano)
 	if a.sequence != "" {
-		return "sequence:" + a.sequence + ":" + a.interval.EndedAt.Format(time.RFC3339Nano)
+		return "sequence:" + a.span.trace + ":" + a.sequence + ":" + end
 	}
-	if !a.interval.EndedAt.IsZero() {
-		return "time:" + a.span.trace + ":" + a.span.span + ":" + a.interval.EndedAt.Format(time.RFC3339Nano)
+	if a.span.span != "" && !a.interval.EndedAt.IsZero() {
+		return "span:" + a.span.trace + ":" + a.span.span + ":" + end
 	}
 	return ""
 }
@@ -490,7 +367,11 @@ func dedupeClaudeAttempts(events []claudeAttempt) []claudeAttempt {
 	clients := make(map[string]string)
 	for _, a := range events {
 		if a.clientID != "" && a.requestID != "" {
-			clients[a.requestID] = a.clientID
+			if previous, ok := clients[a.requestID]; !ok || previous == a.clientID {
+				clients[a.requestID] = a.clientID
+			} else {
+				clients[a.requestID] = ""
+			}
 		}
 	}
 	seen := make(map[string]int)
@@ -501,11 +382,31 @@ func dedupeClaudeAttempts(events []claudeAttempt) []claudeAttempt {
 		if !ok || key == "" {
 			seen[key] = len(attempts)
 			attempts = append(attempts, a)
-		} else if a.interval.established() && (!attempts[index].interval.established() || a.apiRequest && !attempts[index].apiRequest) {
+		} else if a.interval.established() && !attempts[index].interval.established() {
+			attempts[index] = a
+		} else if attempts[index].duration == nil && a.duration != nil {
 			attempts[index] = a
 		}
 	}
 	return attempts
+}
+
+func (a claudeAttempt) matches(key claudeSpanKey, span claudeSpan) bool {
+	return a.span == key || a.clientID != "" && slices.Contains(span.requestIDs, a.clientID) ||
+		a.requestID != "" && slices.Contains(span.requestIDs, a.requestID)
+}
+
+func (a claudeAttempt) mayOverlap(key claudeSpanKey, span claudeSpan) bool {
+	if a.span.trace != "" && a.span.trace != key.trace {
+		return false
+	}
+	if a.interval.EndedAt.IsZero() || !span.interval.established() {
+		return true
+	}
+	if a.interval.EndedAt.Before(span.interval.StartedAt) {
+		return false
+	}
+	return a.interval.StartedAt.IsZero() || !a.interval.StartedAt.After(span.interval.EndedAt)
 }
 
 func (t *claudeTiming) collect(inv *invocationTiming) ([]TimingReason, []TimingReason) {
@@ -528,35 +429,42 @@ func (t *claudeTiming) collect(inv *invocationTiming) ([]TimingReason, []TimingR
 	if !perAttempt {
 		model = append(model, TimingUnsupportedVersion)
 	}
-	covered := make(map[claudeSpanKey]bool)
-	coveredIDs := make(map[string]bool)
-	var uncorrelated []claudeAttempt
-	for _, a := range dedupeClaudeAttempts(t.attempts) {
-		if !perAttempt && a.apiRequest {
-			continue
-		}
-		inv.addCall(CallTiming{Kind: TimingModel, Interval: a.interval, ReportedDurationMS: a.duration, Outcome: a.outcome}, false)
-		if a.interval.established() {
-			covered[a.span] = true
-			coveredIDs[a.clientID], coveredIDs[a.requestID] = a.clientID != "", a.requestID != ""
-			uncorrelated = append(uncorrelated, a)
+	var attempts, logical []claudeAttempt
+	for _, a := range t.attempts {
+		// api_error is emitted after retry exhaustion. The retry count can
+		// reset after a stream failure, so even attempt=1 is not a per-try log.
+		if perAttempt && a.apiRequest {
+			attempts = append(attempts, a)
+		} else {
+			logical = append(logical, a)
 		}
 	}
+	attempts = dedupeClaudeAttempts(attempts)
+	logical = dedupeClaudeAttempts(logical)
 	for _, key := range keys {
 		span := t.spans[key]
 		switch span.name {
 		case "claude_code.llm_request":
-			matched := covered[key] || slices.ContainsFunc(span.requestIDs, func(id string) bool { return coveredIDs[id] })
-			if span.attempts == 1 && matched {
+			a, matches := -1, 0
+			ambiguous := span.ambiguous || span.attempts != 1 || !perAttempt
+			for i, attempt := range attempts {
+				if attempt.matches(key, span) {
+					a, matches = i, matches+1
+				} else if attempt.mayOverlap(key, span) {
+					ambiguous = true
+				}
+			}
+			exhausted := slices.ContainsFunc(logical, func(event claudeAttempt) bool {
+				return event.matches(key, span) || event.mayOverlap(key, span)
+			})
+			if !ambiguous && !exhausted && matches == 1 {
+				if !attempts[a].interval.established() {
+					attempts[a].interval = span.interval
+				}
 				continue
 			}
-			ambiguous := slices.ContainsFunc(uncorrelated, func(a claudeAttempt) bool {
-				if a.span.trace != "" && a.span.trace != key.trace {
-					return false
-				}
-				return a.interval.StartedAt.Before(span.interval.EndedAt) && a.interval.EndedAt.After(span.interval.StartedAt)
-			})
-			inv.addCall(CallTiming{Kind: TimingModel, Interval: span.interval, Outcome: span.outcome}, span.attempts != 1 || ambiguous)
+			inv.addCall(CallTiming{Kind: TimingModel, Interval: span.interval, Outcome: span.outcome},
+				ambiguous || exhausted || matches > 1)
 		case "claude_code.tool.execution":
 			kind := span.toolKind
 			if parent := t.spans[span.parent]; parent.name == "claude_code.tool" && kind == "" {
@@ -571,6 +479,18 @@ func (t *claudeTiming) collect(inv *invocationTiming) ([]TimingReason, []TimingR
 			}
 			inv.addCall(CallTiming{Kind: kind, Interval: span.interval, Outcome: span.outcome}, false)
 		}
+	}
+	for _, a := range attempts {
+		inv.addCall(CallTiming{Kind: TimingModel, Interval: a.interval, ReportedDurationMS: a.duration, Outcome: a.outcome}, false)
+	}
+	for _, a := range logical {
+		if slices.ContainsFunc(keys, func(key claudeSpanKey) bool {
+			span := t.spans[key]
+			return span.name == "claude_code.llm_request" && a.matches(key, span)
+		}) {
+			continue
+		}
+		inv.addCall(CallTiming{Kind: TimingModel, ReportedDurationMS: a.duration, Outcome: a.outcome}, true)
 	}
 	for _, seen := range t.sequence {
 		for n := range seen {

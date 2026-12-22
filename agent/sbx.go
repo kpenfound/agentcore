@@ -376,8 +376,11 @@ func (s *sandbox) workspaces() ([]string, error) {
 // denied executables first on PATH when the turn has any.
 func (s *sandbox) command(_ context.Context, bin string, args []string) (string, []string, error) {
 	if s.timing != nil {
-		s.add([]envVar{{"AGENTCORE_TIMING_CLOCK", s.timing.report.ID}})
-		args = append([]string{"-c", sandboxTimingScript, "agentcore-timing", bin}, args...)
+		var rollout string
+		if s.timing.storage != nil {
+			rollout = s.timing.storage.path
+		}
+		args = timingShellArgs(s.timing.report.ID, rollout, bin, args)
 		bin = "/bin/sh"
 	}
 	return s.execCommand(bin, args, true)

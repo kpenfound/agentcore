@@ -781,7 +781,6 @@ func (c *codexConversation) run(turn codexRPCTurn, stop <-chan struct{}) (*codex
 		return nil, err
 	}
 	if turn.timing != nil {
-		turn.timing.started = true
 		var info struct {
 			UserAgent string `json:"userAgent"`
 		}
