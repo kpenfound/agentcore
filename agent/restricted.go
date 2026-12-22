@@ -62,7 +62,7 @@ type RestrictedResult struct {
 //
 // The request may set Name, Profile's execution fields (Name, Agent, Model,
 // Fallback, Effort, MaxTurns, Timeout and Env), Workspace, Prompt, Env,
-// ResumeID and CostCapUSD, which holds each attempt to the cap. Other fields describe capabilities a restricted turn cannot have
+// ResumeID, OnTiming and CostCapUSD, which holds each attempt to the cap. Other fields describe capabilities a restricted turn cannot have
 // and are rejected rather than ignored.
 //
 // CallerMCP names the one MCP server the turn may use, which the caller

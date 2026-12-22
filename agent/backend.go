@@ -407,6 +407,9 @@ func (claudeBackend) consume(r *Runner, stdout io.Reader, transcript io.Writer, 
 	err := r.tee(stdout, transcript, func(line []byte, typ string) {
 		switch typ {
 		case "system", "assistant":
+			if typ == "system" && r.timing != nil {
+				r.timing.claudeInit(line)
+			}
 			var m streamModel
 			if err := json.Unmarshal(line, &m); err != nil {
 				return
@@ -677,6 +680,9 @@ func (codexBackend) consumeStdin(r *Runner, req Request, paths sessionPaths, std
 		Restricted:   paths.restricted,
 		ResumeID:     req.ResumeID,
 		SkillRoots:   skillRoots,
+	}
+	if r.timing != nil {
+		turn.timing = r.timing
 	}
 	if !paths.restricted && paths.turn != nil && paths.turn.Tools != nil {
 		turn.Tools = paths.turn.Tools

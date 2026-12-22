@@ -82,6 +82,7 @@ import (
 // sandbox itself.
 type sandbox struct {
 	container
+	timing *invocationTiming
 	// created is whether `sbx create` succeeded, so that close removes
 	// what exists and nothing else.
 	created bool
@@ -374,6 +375,11 @@ func (s *sandbox) workspaces() ([]string, error) {
 // sandbox and the command, behind a shell that puts the stand-ins for the
 // denied executables first on PATH when the turn has any.
 func (s *sandbox) command(_ context.Context, bin string, args []string) (string, []string, error) {
+	if s.timing != nil {
+		s.add([]envVar{{"AGENTCORE_TIMING_CLOCK", s.timing.report.ID}})
+		args = append([]string{"-c", sandboxTimingScript, "agentcore-timing", bin}, args...)
+		bin = "/bin/sh"
+	}
 	return s.execCommand(bin, args, true)
 }
 
@@ -384,6 +390,10 @@ func (s *sandbox) probe(ctx context.Context, bin string, args []string, extra []
 	if _, err := agentbin.Resolve(bin); err != nil {
 		return nil, err
 	}
+	return s.runProbe(ctx, bin, args, extra, talk)
+}
+
+func (s *sandbox) runProbe(ctx context.Context, bin string, args []string, extra []envVar, talk talker) ([]byte, error) {
 	p := *s
 	p.vars = append(slices.Clone(s.vars), extra...)
 	sbx, sbxArgs, err := p.execCommand(bin, args, false)

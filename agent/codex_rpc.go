@@ -50,6 +50,7 @@ type codexRPCTurn struct {
 	// ends the session as an error, before any thread starts, when the
 	// server answers it with an error or ends first. Empty sends nothing.
 	SkillRoots []string
+	timing     *invocationTiming
 }
 
 // codexSkillsMethod replaces the app-server process's extra skill roots.
@@ -228,6 +229,7 @@ type codexConversation struct {
 	stdin      io.Writer
 	scanner    *bufio.Scanner
 	transcript io.Writer
+	timing     *codexTiming
 	nextID     int
 
 	threadID string
@@ -339,6 +341,7 @@ func (c *codexConversation) await(id int, method string) (json.RawMessage, error
 		if json.Unmarshal(line, &l) != nil {
 			continue
 		}
+		c.timing.notification(l)
 		switch {
 		case l.hasID() && l.Method != "":
 			if err := c.answer(l); err != nil {
@@ -424,6 +427,7 @@ func (c *codexConversation) awaitTurnCompleted(stop <-chan struct{}) error {
 			if json.Unmarshal(line, &l) != nil {
 				continue
 			}
+			c.timing.notification(l)
 			if l.hasID() && l.Method != "" {
 				if err := c.answer(l); err != nil {
 					return codexAppServerEnded("turn/completed")
@@ -757,6 +761,9 @@ func (c *codexConversation) recordTurnCompleted(params json.RawMessage) error {
 func codexRPCRun(stdin io.WriteCloser, stdout io.Reader, transcript io.Writer, turn codexRPCTurn, stop <-chan struct{}, usage *usageMeter) (*codexRPCOutcome, error) {
 	defer func() { _ = stdin.Close() }()
 	c := newCodexConversation(stdin, stdout, transcript, usage)
+	if turn.timing != nil {
+		c.timing = turn.timing.codex
+	}
 	outcome, err := c.run(turn, stop)
 	if err != nil {
 		return &codexRPCOutcome{streamEnd: streamEnd{Diagnostics: c.diagnostics}}, err
@@ -769,8 +776,20 @@ func (c *codexConversation) run(turn codexRPCTurn, stop <-chan struct{}) (*codex
 	if len(turn.TokenPrices) > 0 {
 		turn.Cost.model = turn.Model
 	}
-	if _, err := c.call("initialize", codexRPCClientInfo); err != nil {
+	initialized, err := c.call("initialize", codexRPCClientInfo)
+	if err != nil {
 		return nil, err
+	}
+	if turn.timing != nil {
+		turn.timing.started = true
+		var info struct {
+			UserAgent string `json:"userAgent"`
+		}
+		if json.Unmarshal(initialized, &info) == nil {
+			if version := timingVersion(codexAgentVersion, info.UserAgent); version != "" {
+				turn.timing.report.Version = version
+			}
+		}
 	}
 	if err := c.notify("initialized", nil); err != nil {
 		return nil, codexAppServerEnded("initialized")
@@ -819,6 +838,9 @@ func (c *codexConversation) run(turn codexRPCTurn, stop <-chan struct{}) (*codex
 		return nil, fmt.Errorf("%s: decode response: %w", method, err)
 	}
 	c.threadID = started.Thread.ID
+	if c.timing != nil {
+		c.timing.scope.thread = c.threadID
+	}
 	if len(turn.TokenPrices) > 0 {
 		var model string
 		if json.Unmarshal(started.Model, &model) == nil && model != "" {
@@ -843,6 +865,9 @@ func (c *codexConversation) run(turn codexRPCTurn, stop <-chan struct{}) (*codex
 	}
 	if json.Unmarshal(result, &startedTurn) == nil {
 		c.turnID = startedTurn.Turn.ID
+		if c.timing != nil {
+			c.timing.scope.turn = c.turnID
+		}
 	}
 	c.startTokenTurn()
 
