@@ -31,6 +31,9 @@ import (
 const fakeBunEnv = "AGENTCORE_TEST_FAKE_BUN"
 
 func TestMain(m *testing.M) {
+	if mode := os.Getenv(timingFixtureEnv); mode != "" {
+		os.Exit(runTimingFakeCodex(mode))
+	}
 	if os.Getenv(fakeBunEnv) == "1" {
 		os.Exit(runFakeBun(os.Args[1:]))
 	}

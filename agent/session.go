@@ -83,6 +83,9 @@ type Request struct {
 	// For codex the runner derives the cost at each token update when
 	// Runner.TokenPrices prices the model. An unknown cost never caps a turn.
 	CostCapUSD float64
+	// OnTiming receives Codex timing observations before Run returns.
+	// If only a wrapper dispatch is known, session coverage is unknown.
+	OnTiming func(InvocationTiming) `json:"-"`
 	// CallerMCP is the one MCP server a restricted turn may use, which the
 	// caller serves over streamable HTTP. Only RunRestricted accepts it, on
 	// claude and codex profiles (RestrictedCapabilities.CallerMCP): Run
@@ -284,6 +287,7 @@ type Runner struct {
 	// agent credentials (hostEnv), and its sandbox is given the call's empty
 	// directory alone (r.boundary).
 	completing bool
+	timing     *invocationTiming
 	// Stream, when set, receives every stream-json line (debug output).
 	Stream io.Writer
 	Logger *slog.Logger
@@ -312,7 +316,7 @@ type turnKind struct {
 }
 
 // runTurn is the lifecycle run, RunRestricted and Complete share.
-func (r *Runner) runTurn(ctx context.Context, req Request, kind turnKind) (*Result, error) {
+func (r *Runner) runTurn(ctx context.Context, req Request, kind turnKind) (result *Result, runErr error) {
 	restricted := kind.restricted
 	runner := *r
 	r = &runner // per-run defaults must not mutate a shared runner
@@ -375,6 +379,12 @@ func (r *Runner) runTurn(ctx context.Context, req Request, kind turnKind) (*Resu
 
 	paths := sessionPaths{dir: sessionDir, systemPrompt: systemPromptPath, prompt: promptPath, restricted: restricted, completion: kind.completion, skillRoots: new([]string)}
 	paths.mcp = maps.Clone(req.Profile.MCP)
+	if req.OnTiming != nil {
+		r.timing = newInvocationTiming(be.Name, req.Profile, turn)
+		if r.timing != nil {
+			defer func() { r.timing.finish(req.OnTiming, result, runErr) }()
+		}
+	}
 	var box box
 	startupBegan := time.Now()
 	switch req.Profile.Sandbox {
@@ -414,6 +424,13 @@ func (r *Runner) runTurn(ctx context.Context, req Request, kind turnKind) (*Resu
 	if box == nil {
 		if env, err = denyExecutables(filepath.Join(sessionDir, deniedBinDir), turn.DeniedExecutables, env); err != nil {
 			return nil, err
+		}
+	}
+	if r.timing != nil {
+		sbx, _ := box.(*sandbox)
+		extra = append(extra, r.timing.prepare(ctx, paths, sbx, bin, environmentWith(env, extra))...)
+		if sbx != nil {
+			sbx.timing = r.timing
 		}
 	}
 	for _, v := range extra {
@@ -462,6 +479,13 @@ func (r *Runner) runTurn(ctx context.Context, req Request, kind turnKind) (*Resu
 	runCtx, cancel := context.WithTimeout(capCtx, timeout)
 	defer cancel()
 
+	var guest *sbxTiming
+	if r.timing != nil {
+		guest = r.timing.guest
+		if guest != nil {
+			guest.runCtx = runCtx
+		}
+	}
 	cmd := exec.CommandContext(runCtx, bin, args...)
 	cmd.Dir = req.workDir()
 	paths.ctx = runCtx
@@ -502,13 +526,19 @@ func (r *Runner) runTurn(ctx context.Context, req Request, kind turnKind) (*Resu
 	cmd.Env = env
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Cancel = func() error {
+		if terminal := guest.terminalStatus(); terminal != nil && terminal.interruption == nil {
+			// The CLI has exited. Allow bounded timing finalization to
+			// finish without an interruption error from os/exec.
+			return os.ErrProcessDone
+		}
 		if stop != nil {
 			close(stop)
 			select {
 			case <-done:
-				// consumeStdin returned: its turn ended, gracefully or
-				// not, and there is nothing left to kill for.
-				return nil
+				if guest == nil {
+					return nil
+				}
+				// RPC completion can leave the observed CLI running.
 			case <-time.After(cmd.WaitDelay):
 				// No turn/completed within the runner's own WaitDelay: the
 				// kill below follows exactly as it would have immediately.
@@ -534,6 +564,10 @@ func (r *Runner) runTurn(ctx context.Context, req Request, kind turnKind) (*Resu
 
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
+	if guest != nil {
+		guest.stderr = &stderr
+		cmd.Stderr = guest
+	}
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return nil, err
@@ -568,6 +602,9 @@ func (r *Runner) runTurn(ctx context.Context, req Request, kind turnKind) (*Resu
 	if err := start(); err != nil {
 		return nil, fmt.Errorf("start %s: %w", filepath.Base(bin), err)
 	}
+	if r.timing != nil {
+		r.timing.dispatched = true
+	}
 	// Record the pid so orphan cleanup can find the session after a crash.
 	if err := procs.WritePID(sessionDir, cmd.Process.Pid); err != nil {
 		r.Logger.Warn("write pid file", "session", req.Name, "err", err)
@@ -578,7 +615,13 @@ func (r *Runner) runTurn(ctx context.Context, req Request, kind turnKind) (*Resu
 	var limit *RateLimit
 	var scanErr error
 	if hasStdin {
-		if stdin != "" {
+		if guest != nil {
+			scanErr = guest.authenticate(stdinPipe)
+			if scanErr != nil {
+				_ = stdinPipe.Close()
+			}
+		}
+		if scanErr == nil && stdin != "" {
 			_, scanErr = io.WriteString(stdinPipe, stdin)
 		}
 		if scanErr == nil {
@@ -591,6 +634,9 @@ func (r *Runner) runTurn(ctx context.Context, req Request, kind turnKind) (*Resu
 		final, limit, scanErr = be.impl.consume(r, stdout, transcript, cost, usage)
 	}
 	waitErr := cmd.Wait()
+	if guest != nil {
+		guest.flush()
+	}
 	res.Duration = time.Since(started)
 	if cs := kind.completion; cs != nil {
 		cs.turn = time.Since(cs.turnBegan)
@@ -626,35 +672,55 @@ func (r *Runner) runTurn(ctx context.Context, req Request, kind turnKind) (*Resu
 		res.NumTurns = CountTurns(transcriptPath)
 	}
 	var exitErr *exec.ExitError
+	interrupted := runCtx.Err()
+	terminal := guest.terminalStatus()
+	var cliFailed bool
+	if terminal != nil {
+		interrupted = terminal.interruption
+		if interrupted == nil {
+			waitErr = nil
+			cliFailed = terminal.code != 0
+		}
+	}
 	// A turn the runner stopped for its cost is not the caller's to have
 	// stopped: it ended, and is reported below with the cost it reached.
 	stoppedForCost := errors.Is(context.Cause(capCtx), errCostCap)
 	switch {
-	case runCtx.Err() == context.DeadlineExceeded:
+	case interrupted == context.DeadlineExceeded:
 		res.TimedOut = true
 		res.IsError = true
 		res.ExitCode = -1
 		res.ErrorSubtype = "timeout"
-	case runCtx.Err() == context.Canceled && (waitErr != nil || be.Name == AgentDagger) && !stoppedForCost:
+	case interrupted == context.Canceled && (waitErr != nil || terminal != nil || be.Name == AgentDagger) && !stoppedForCost:
 		// The caller cancelled the session — a hard stop, or an
 		// interrupt around a run outside the loop — and the process group
 		// was killed before it finished. No result file is written: its
 		// absence is what says a session never finished, and is what lets
 		// CheckInterrupted report the directory as interrupted so the next
-		// run resumes the work through the ordinary crash-recovery path. A
-		// process that had already exited cleanly (waitErr nil) finished
-		// its work whatever the context says, and is reported as usual.
+		// run resumes the work through the ordinary crash-recovery path.
 		r.Logger.Warn("session stopped", "session", req.Name, "role", req.Profile.Name)
+		if r.timing != nil {
+			r.timing.report.Outcome = TimingCancelled
+		}
 		return nil, fmt.Errorf("session stopped: %w", context.Cause(runCtx))
-	case errors.As(waitErr, &exitErr):
-		res.ExitCode = exitErr.ExitCode()
+	case cliFailed, errors.As(waitErr, &exitErr):
+		var sig syscall.Signal
+		if cliFailed {
+			res.ExitCode = terminal.code
+			if terminal.code < 0 {
+				sig = syscall.Signal(-terminal.code)
+				res.ExitCode = -1
+			}
+		} else {
+			res.ExitCode = exitErr.ExitCode()
+			sig, _ = terminatingSignal(exitErr.ProcessState)
+		}
 		res.IsError = true
-		sig, signalled := terminatingSignal(exitErr.ProcessState)
-		if signalled {
+		if sig != 0 {
 			res.Signal = int(sig)
 		}
 		if res.ErrorSubtype == "" {
-			if signalled {
+			if sig != 0 {
 				res.ErrorSubtype = "signal_" + signalName(sig)
 			} else {
 				res.ErrorSubtype = "exit_" + strconv.Itoa(res.ExitCode)

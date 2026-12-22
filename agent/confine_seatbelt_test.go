@@ -447,6 +447,53 @@ echo '{"type":"result","subtype":"success"}'
 	}
 }
 
+func TestSeatbeltUsesTheSameTaskCommandAndProfileWithTiming(t *testing.T) {
+	l := newConfinedLayout(t)
+	profileOut := filepath.Join(l.session, "profile")
+	commandOut := filepath.Join(l.session, "command")
+	wrapper := agenttest.Script(t, "sandbox-exec", `
+[ "$1" = -p ] || exit 64
+printf '%s' "$2" > `+profileOut+`
+shift 2
+if [ "$2" = app-server ]; then printf '%s\n' "$@" > `+commandOut+`; fi
+exec "$@"
+`)
+	bin := timingCodexCLI(t, "", successfulTimingTurn)
+	r := Runner{CodexBin: bin, Confiner: seatbeltConfiner{bin: wrapper}, SystemPaths: []Mount{{Path: l.system, Access: ReadOnly}}}
+	req := l.request(SandboxNone)
+	req.Profile.Agent = AgentCodex
+
+	run := func() (profile, command string) {
+		t.Helper()
+		if res, err := r.Run(t.Context(), req); err != nil || res == nil || res.IsError || res.ResultText != "task output" {
+			t.Fatalf("run: %+v, %v", res, err)
+		}
+		profileBytes, err := os.ReadFile(profileOut)
+		if err != nil || len(profileBytes) == 0 {
+			t.Fatalf("profile: %q, %v", profileBytes, err)
+		}
+		commandBytes, err := os.ReadFile(commandOut)
+		if err != nil || !strings.HasPrefix(string(commandBytes), bin+"\napp-server\n") {
+			t.Fatalf("sandbox-exec task: %q, %v", commandBytes, err)
+		}
+		if err := os.Remove(commandOut); err != nil {
+			t.Fatal(err)
+		}
+		return string(profileBytes), string(commandBytes)
+	}
+	profile, command := run()
+	var reports []InvocationTiming
+	req.OnTiming = func(report InvocationTiming) { reports = append(reports, report) }
+	timedProfile, timedCommand := run()
+	if timedProfile != profile || timedCommand != command {
+		t.Errorf("timing changed the profiled command: %q, want %q", timedCommand, command)
+	}
+	if len(reports) != 1 {
+		t.Fatalf("reports = %+v, want one", reports)
+	}
+	assertUnknownTimingSession(t, reports[0], TimingConfinedHost, "0.162.1", TimingSucceeded)
+}
+
 func TestSeatbeltRunsNothingWhenTheProfileCannotBeApplied(t *testing.T) {
 	l := newConfinedLayout(t)
 	marker := filepath.Join(l.session, "ran")

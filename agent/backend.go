@@ -678,6 +678,9 @@ func (codexBackend) consumeStdin(r *Runner, req Request, paths sessionPaths, std
 		ResumeID:     req.ResumeID,
 		SkillRoots:   skillRoots,
 	}
+	if r.timing != nil {
+		turn.timing = r.timing
+	}
 	if !paths.restricted && paths.turn != nil && paths.turn.Tools != nil {
 		turn.Tools = paths.turn.Tools
 		turn.ConfigDir = req.workDir()

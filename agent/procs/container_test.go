@@ -131,18 +131,21 @@ func TestFindAttachesTheContainerToItsSession(t *testing.T) {
 	// A stand-in for the engine client, so the ps scan of this machine
 	// sees what it would see of a container session: a process named
 	// docker whose command line carries the container's label and name.
-	// It is a shell reached through a symbolic link of that name, which is
-	// what the process table shows and what actually runs.
+	// The shell blocks on stdin without forking a child that ps could see
+	// with the same command line before exec.
 	client := filepath.Join(t.TempDir(), "docker")
 	if err := os.Symlink(shPath(t), client); err != nil {
 		t.Skipf("cannot name a shell docker to stand in for the engine client: %v", err)
 	}
-	cmd := exec.Command(client, "-c", "sleep 60 & wait", "run",
+	cmd := exec.Command(client, "-c", "read -r line", "run",
 		"--name", "agent-developer-issue-1-r1-ab12", "--label", ContainerLabel+"="+dir)
+	if _, err := cmd.StdinPipe(); err != nil {
+		t.Fatal(err)
+	}
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = cmd.Process.Kill(); _, _ = cmd.Process.Wait() })
+	t.Cleanup(func() { _ = cmd.Process.Kill(); _ = cmd.Wait() })
 	if err := WritePID(dir, cmd.Process.Pid); err != nil {
 		t.Fatal(err)
 	}

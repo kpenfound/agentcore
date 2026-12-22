@@ -72,6 +72,87 @@ The caller also supplies:
   | pi       | each assistant `message_end`'s cost, summed | after the response that reaches the cap    |
   | codex    | derived from usage and `Runner.TokenPrices` | at the token update that reaches the cap   |
 
+### Measure invocation timing
+
+Set `Request.OnTiming` for Codex on the host, a confined host, or sbx.
+The callback receives an `agent.InvocationTiming` before `Runner.Run`,
+`Runner.RunRestricted` or a prepared session's `Run` returns, including
+interrupted runs that return an error without a `Result`. Each invocation
+has an opaque ID, including retries, fallbacks and resumes. Call IDs are
+opaque and local to that invocation. Synchronize callbacks that write to
+shared state. Claude Code timing is deferred and its telemetry settings
+remain under caller and provider control.
+
+```go
+req.OnTiming = func(timing agent.InvocationTiming) {
+	fmt.Printf("%s %s %s %s\n", timing.ID, timing.Backend,
+		timing.Version, timing.SessionCoverage.Level)
+}
+result, err := runner.Run(ctx, req)
+```
+
+Schema 1 uses half-open UTC intervals. Call `timing.ValidateSession()`
+before using `timing.Session` as elapsed time. A qualified sbx estimate
+has `bounded_estimate` quality and partial session coverage. It encloses
+launch to exit and can include up to the reported
+`max_duration_inflation_ms` of pre-launch and post-exit observation time.
+The limit is 100 ms and 1% of the minimum possible lifetime per
+invocation. Short runs and delayed observations can exceed the limit.
+An established model or tool execution edge outside the enclosure
+invalidates the estimate. Keep the brackets and calls for coverage
+reporting and exclude that invocation from elapsed-time breakdowns.
+Read rejected or unmatched readings in `SessionEvidence.Observed`.
+`Result.StartedAt` and `Result.Duration` describe the broader runner
+lifecycle. [Schema 1 examples and deployment checks](agent/testdata/execution-clock/README.md)
+
+In a disposable Linux sbx guest, the optional observer uses
+`/usr/bin/python3` (3.9 or newer). It confirms the same native
+executable through procfs, observes child status independently of
+app-server output, and uses the guest's real-time clock for the
+launch and exit brackets. Missing observer capabilities use the
+ordinary command. A launcher whose final executable cannot be confirmed
+leaves session timing unknown. Host and confined host launches can
+report call observations with unknown session timing.
+
+Read session, model and tool coverage separately. Partial call coverage
+means the call evidence exists and the full set is unproven. Unknown
+coverage means the signal lacks usable evidence. A tool execution duration
+without an interval has no position on the session clock. Complete call
+coverage and measured zero require authoritative accounting for the full
+set, including empty sets. Keep residual time unknown when either call
+signal is incomplete.
+
+Codex 0.136.0 and 0.162.1 rollout events can establish intervals for model
+attempts, including failures and cancellations. The tool reducer uses
+native execution boundaries and verified execution durations. Dispatch,
+approval and item timestamps cannot anchor execution. An approved MCP
+completion can supply a duration alone. For managed MCP, compare
+`CallTiming.MCPCorrelation` to `agent.MCPBridgeCorrelation(timing.ID, bridgeID)`
+using the server's `codex_bridge_mcp_call_id` request metadata. Count a
+handler interval only after matching it uniquely and verifying its clock
+alignment. [Codex 0.136.0 rollout format](https://github.com/openai/codex/tree/rust-v0.136.0/codex-rs/rollout-trace) · [Codex 0.162.1 rollout format](https://github.com/openai/codex/tree/rust-v0.162.1/codex-rs/rollout-trace)
+
+Rollout capture respects a caller-supplied `CODEX_ROLLOUT_TRACE_ROOT` and
+reads only its own invocation directory. For sbx this directory is
+private guest storage outside the granted mounts. It has no dependency
+on a writable session directory. For host and confined host placements,
+capture needs a writable session grant. Rollout adds CLI disk I/O and
+bounded local parsing. The observer sends only allowlisted timing
+metadata in authenticated frames, separate from the app-server
+transcript. It removes its directory after extraction. Hard removal
+discards guest storage and the runner retains observations already
+received. The observer sends the CLI exit status before finalizing
+capture. When the runner receives that status before interruption, the
+CLI status governs the outcome through cleanup. If final extraction or
+frame delivery runs out of time, the runner reports incomplete call
+coverage. Without capture, supported app-server item durations can still
+supply partial evidence.
+
+Verify the installed executable, launch path and guest clock on each
+local and fleet worker. Run an opted-in turn that uses model requests
+and native and MCP tools. Inspect the reported timing, coverage and
+cleanup. Dagger fixtures exercise the contract with scripted agents.
+
 ### Price codex sessions
 
 Set `Runner.TokenPrices` to the prices you pay in USD per million tokens.
