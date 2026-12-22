@@ -139,7 +139,6 @@ func TestTimingReportsTimeout(t *testing.T) {
 
 func TestTimingSandboxPreservesStderrWithAReadOnlySessionMount(t *testing.T) {
 	bin := timingCodexCLI(t, `
-[ -z "${CODEX_ROLLOUT_TRACE_ROOT-}" ] || exit 99
 printf 'agent stderr without a newline' >&2
 `, successfulTimingTurn)
 	dir := realTempDir(t)
@@ -166,7 +165,7 @@ printf 'agent stderr without a newline' >&2
 	}
 }
 
-func TestTimingSandboxRunsTheOrdinaryTaskWhenTheGuestRejectsTheTimingShell(t *testing.T) {
+func TestTimingSandboxRunsTheOrdinaryTaskWhenTheGuestLacksPython(t *testing.T) {
 	bin := timingCodexCLI(t, `
 echo launch >> "$TASK_SESSION_DIR/launches"
 [ "$TASK_VALUE" = "granted value" ] || exit 99
@@ -180,7 +179,7 @@ case "$line" in *'"text":"task input"'*) ;; *) exit 99 ;; esac
 			dir := realTempDir(t)
 			r := Runner{CodexBin: bin, SbxBin: fakeSbx(t)}
 			sbxDir := filepath.Dir(r.SbxBin)
-			if err := os.WriteFile(filepath.Join(sbxDir, "reject-exec-shell"), nil, 0o600); err != nil {
+			if err := os.WriteFile(filepath.Join(sbxDir, "reject-exec-python"), nil, 0o600); err != nil {
 				t.Fatal(err)
 			}
 			req := grantAll(Request{
@@ -432,7 +431,7 @@ func assertCodexTiming(t *testing.T, report InvocationTiming) {
 			t.Errorf("nonunique call key in %+v", call)
 		}
 		ids[call.ID] = true
-		if call.Interval.established() {
+		if call.Interval.Valid() {
 			measured = append(measured, string(call.Kind)+":"+string(call.Outcome)+":"+call.Interval.EndedAt.Sub(call.Interval.StartedAt).String())
 		} else {
 			suffix := ""
@@ -653,6 +652,12 @@ func TestTimingDoesNotTreatWrapperStartAsCLILaunch(t *testing.T) {
 				version := "0.162.1"
 				if outcome != "early-exit" {
 					version = ""
+				}
+				if sandbox == SandboxSbx && outcome == "exec-failure" {
+					if len(reports) != 0 {
+						t.Fatalf("known exec failure reported an invocation: %+v", reports)
+					}
+					return
 				}
 				if len(reports) != 1 {
 					t.Fatalf("reports = %+v, want one with unknown boundaries", reports)

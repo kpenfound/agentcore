@@ -7,7 +7,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -83,8 +82,7 @@ import (
 // sandbox itself.
 type sandbox struct {
 	container
-	rollout   *timingStorage
-	rolloutID string
+	timing *invocationTiming
 	// created is whether `sbx create` succeeded, so that close removes
 	// what exists and nothing else.
 	created bool
@@ -377,37 +375,11 @@ func (s *sandbox) workspaces() ([]string, error) {
 // sandbox and the command, behind a shell that puts the stand-ins for the
 // denied executables first on PATH when the turn has any.
 func (s *sandbox) command(ctx context.Context, bin string, args []string) (string, []string, error) {
-	if s.rollout != nil {
-		probeCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
-		defer cancel()
-		const shell = "/bin/sh"
-		id := s.rolloutID
-		output, err := s.runProbe(probeCtx, shell, []string{"-c", `printf '%s' "$1"`, "agentcore-rollout-probe", id}, nil,
-			func(_ io.Writer, stdout io.Reader) ([]byte, error) {
-				return io.ReadAll(io.LimitReader(stdout, int64(len(id)+1)))
-			})
-		if err == nil && string(output) == id {
-			args = append([]string{"-c", sbxRollout, "agentcore-rollout", id, s.rollout.path, bin}, args...)
-			bin = shell
-		}
+	if s.timing != nil {
+		bin, args = s.observeCommand(ctx, bin, args)
 	}
 	return s.execCommand(bin, args, true)
 }
-
-// Check the guest can read the marker from the host-backed grant before
-// enabling private rollout capture. The shell execs the ordinary command.
-const sbxRollout = `
-id=$1
-rollout=$2
-shift 2
-if [ -z "${CODEX_ROLLOUT_TRACE_ROOT-}" ] &&
-   IFS= read -r marker < "$rollout/marker" &&
-   [ "$marker" = "$id" ] &&
-   [ -w "$rollout" ]; then
-    export CODEX_ROLLOUT_TRACE_ROOT="$rollout"
-fi
-exec "$@"
-`
 
 // probe runs a command in the session's sandbox before the session's own:
 // `sbx exec` without stdin unless talk converses over it, with the

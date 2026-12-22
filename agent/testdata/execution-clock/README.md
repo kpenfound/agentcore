@@ -1,185 +1,152 @@
-# Execution clock and provider timing evidence
+# Codex execution timing
 
-## Interim Osmia and Apiary handoff
+## Placement and signals
 
-Apiary declares the Osmia service on `ilus` with Codex profiles and `sbx`.
-The live execution path and active fleet inventory remain unverified. The
-manager opened an owner card to identify an existing inventory source or an
-operator who can supply it. Production source selection requires that
-inventory. Both consumers have yet to acknowledge the same timing contract.
+Osmia and Apiary use the schema 1 contract below. The service runs Codex
+in sbx on Ilus. The owner and connected-worker inventory identify the
+local Linux worker and Mac.belt as sbx placements. The observer runs in
+the guest in both cases. Worker names and operating systems do not
+establish the guest image, CLI build or coverage.
 
-| Path | Repository evidence reported by the manager | Operational evidence needed |
+| Placement | Session evidence | Call evidence |
 | --- | --- | --- |
-| Osmia service | `services/osmia/config/config.toml` declares Codex profiles and `sbx`. The `osmia sandbox build` recipe saves `osmia:latest` and checks for Codex 0.136.0 or later. The turn-scoped Osmia HTTP MCP endpoint is exposed to the guest through the sandbox host. | Confirm the effective profile and placement, worker and guest OS and architecture, template and immutable image identity, and resolved `codex app-server` path, executable identity and installed build. Confirm the effective MCP route, execution clock and policy, process observation and filesystem grants, and private writable storage with cleanup on success, failure and interruption. |
-| Fleet | The fleet client loads its local config and runner. The host runner uses the worker's turn endpoint, and the fleet client forwards managed MCP calls to the service. The checked-in fleet result type carries no session or call timing fields. See Osmia's `cmd/osmia/main.go`, `internal/fleet/client.go` and `internal/fleet/fleet.go`. | Confirm the active worker classes or confirm there are none. For each active class, obtain the client revision, deployment facts listed for the service, effective MCP route, and evidence of which timing fields the deployed client can return. |
-| Inactive, historical and other placements | Agentcore supports host, Linux Landlock, macOS Seatbelt and `sbx` launch paths. | Distinguish inactive classes from active classes with unknown details. Treat historical reports lacking quality metadata as unknown. |
+| Disposable Linux sbx guest | Launch and exit brackets for a verified native ELF CLI through `/usr/bin/python3` 3.9 or newer, procfs and an execution clock checked with Linux timerfd. A symlink to the verified native executable is supported. A script or delegating launcher whose CLI identity is unverified leaves the session unknown. | Private guest rollout extraction for 0.136.0 and 0.162.1 when capture is available. Supported app-server durations can survive missing rollout. |
+| Host or confined host | Session coverage unknown. The ordinary host, Landlock and Seatbelt launches apply. | Supported rollout versions require a writable session grant and access under the active profile. App-server durations can survive missing rollout. |
+| Claude Code | Timing deferred. | Ordinary caller exporter and telemetry settings apply. |
 
-Use service health and connected-client records to identify effective
-placements and active classes. Fill in the remaining fields from deployed
-configuration and existing operational observations. A readiness floor,
-source checkout, local CLI or fake engine cannot establish the running build
-or runtime coverage.
+The template readiness floor is 0.136.0. The installed build and signal
+coverage must be observed on each deployment. The version probe and
+app-server identity supply version evidence. The rollout reducer supports
+these signals.
 
-## Codex session source by placement
-
-The runner leaves both session boundaries unknown on all placements.
-The source assessment of `19d5b0c` recorded samples before process start
-or guest spawn. Successful spawn confirmed a child without dating exec.
-The Linux probes below establish policy-dependent feasibility.
-
-Evaluate a direct execution-clock source if the deployed policy provides
-reliable successful exec and process exit timestamps. An alternative
-would need invocation-specific launch and exit evidence on that same
-clock, with an enforced error bound. A wait receipt gives only an upper
-exit bound. Count concurrent output handling while the CLI is running and
-exclude post-exit draining. The sbx client, version and shell probes,
-wrappers and host-side exit status cannot date the guest CLI. Any proposed
-collector must preserve grants, interruption and the ordinary launch
-when collection is unavailable. Preserve independently observed calls.
-
-On a confirmed Landlock worker, validate the observer and storage under the
-worker's actual profile. The placement decision for Seatbelt is to use the
-established direct `sandbox-exec` launch with the generated profile and keep
-unsupported timing unknown. Dagger can verify profile and launch wiring.
-macOS kernel enforcement is outside that verification. If an active
-Seatbelt worker needs a launch change whose safety depends on real kernel
-verification, block that change. The owner must identify a supported
-placement or revise the affected delivery requirement. Apply the same
-escalation to any required worker without private collection or usable
-session timing. An unknown-only report supplies no denominator to Grafana.
-
-## Codex call evidence
-
-The extractor recognizes Codex 0.136.0 and 0.162.1. These are source and
-fixture capabilities. Runtime coverage depends on the installed build and
-which events survive that invocation.
-
-| Signal | 0.136.0 and 0.162.1 evidence | Coverage limit |
+| Signal | Evidence | Coverage limit |
 | --- | --- | --- |
-| Model requests | Pair rollout inference start with completion, failure or cancellation on the inference call ID. Scope to the current root turn and its subagents. Both rollout writers sample Unix milliseconds from `SystemTime::now()`. | Missing or ambiguous pairs leave the interval unavailable. Token updates, message events and time to first token do not supply a boundary. |
-| Native execution | Prefer paired runtime boundaries. The 0.136.0 command runtime end can anchor a matching execution duration. In 0.162.1 the compatibility end can carry an item timestamp. A matching unified-exec startup marker can anchor its runtime duration. App-server command durations can survive with neither execution boundary. | Dispatch and item lifetime can precede execution. Retain a verified duration alone when the execution anchor is missing. |
-| MCP execution | The approved-call path measures a duration after approval. Both rollout versions also assign a bridge correlation ID and can propagate it in the outgoing request's `codex_bridge_mcp_call_id` metadata. | MCP compatibility events bracket item lifetime. The correlation record proves neither execution timestamp. The current extractor returns an approved duration without an interval. A managed MCP handler could supply its own body interval if the ID reaches the handler, matches one rollout call and has a bounded mapping to the invocation clock. This would cover that body on that server. Its transport and other executions would remain unknown. No active route or such clock mapping is confirmed. |
+| Model requests | Match rollout inference starts with completions, failures or cancellations by scope and inference call ID. Codex records Unix milliseconds on its execution clock. | Missing or conflicting edges cannot establish a pair. Token, message and first-token timings supply no request boundary. |
+| Native execution | Prefer paired runtime boundaries. The 0.136.0 execution completion can anchor a supported duration. In 0.162.1 the legacy completion can carry the item timestamp. A matching unified-exec startup marker can anchor an execution duration. | Item lifetime, dispatch, approval and refusal supply no execution boundary. A duration without an anchor stays unpositioned. |
+| MCP execution | Approved execution can supply a duration. A uniquely matched rollout correlation carries an invocation-local alias for `codex_bridge_mcp_call_id`. | The compatibility events bracket item lifetime. The caller can match and time a managed handler body after verifying clock alignment. The alias alone supplies neither an interval nor clock alignment. |
 
-Treat refused and cancelled approvals as having no execution evidence.
-Deduplicate app-server and rollout observations of the same execution,
-preserving separate inference attempts and concurrent and nested calls.
-Neither release's best-effort events prove complete accounting or an empty
-set of calls. [0.136.0 rollout source](https://github.com/openai/codex/tree/rust-v0.136.0/codex-rs/rollout-trace) · [0.162.1 rollout source](https://github.com/openai/codex/tree/rust-v0.162.1/codex-rs/rollout-trace) · [0.136.0 approved MCP path](https://github.com/openai/codex/blob/rust-v0.136.0/codex-rs/core/src/mcp_tool_call.rs#L304) · [0.162.1 approved MCP path](https://github.com/openai/codex/blob/rust-v0.162.1/codex-rs/core/src/mcp_tool_call.rs#L443)
+Use `agent.MCPBridgeCorrelation(invocationID, bridgeID)` to match the
+report alias. Derive the alias from the actual MCP request's metadata.
+On fleet runs time managed tool execution at the service handler
+and exclude forwarding. A missing or ambiguous match leaves the provider
+observation partial. Verify a clock mapping before using any separate
+handler clock, including across guest and host. The session clock
+metadata describes the execution clock only.
+[0.136.0 rollout source](https://github.com/openai/codex/tree/rust-v0.136.0/codex-rs/rollout-trace) · [0.162.1 rollout source](https://github.com/openai/codex/tree/rust-v0.162.1/codex-rs/rollout-trace) · [Codex MCP bridge metadata](https://github.com/openai/codex/blob/rust-v0.136.0/codex-rs/rollout-trace/src/mcp.rs)
 
-Verify that the actual app-server and observer use the same execution-side
-real-time clock. Bound clock resolution, clock-rate error between samples
-and any translation to Unix milliseconds for the whole invocation. A common
-UTC epoch, host or filesystem timestamps and a single offset reading cannot
-establish this. Reject an observed clock step, loss of clock monitoring or an
-unbounded conversion. A Linux candidate uses execution-side real-time
-observations checked against a monotonic clock and clock-step detection,
-with a bound from that placement's clock policy. Guest fleet or backend
-clocks must be verified where the observations are made.
+## Linux guest observation
 
-Rollout tracing requires application access to invocation-private writable
-storage. For sbx, the current extractor needs a writable same-path host
-bind and guest access to the invocation marker. Verify that the raw bundle
-stays private on the execution worker and out of transcripts and telemetry,
-and that the runner removes it on success, failure and interruption.
-Collection adds diagnostic I/O and local parse cost. Missing private
-storage or missing events leave the affected measurements unknown. Claude
-instrumentation is deferred under the Codex deployment spec.
+The observer is optional and runs after the existing sbx preparation.
+It samples before launch and after Python's child exec-error channel
+and a procfs executable check confirm the direct CLI. It identifies the
+selected ELF by device and inode. An exec failure supplies no session.
+If launch is ambiguous the runner can report unknown coverage, and it
+never relaunches that invocation. Ordinary command admission, mounts,
+granted services and cancellation apply.
 
-## Timing contract draft, version 1
+The sole waiter samples before a `waitid` check and advances the lower
+exit bound only when the child has no terminal status and procfs still
+shows the same execution. It samples the upper bound when termination
+becomes waitable, before reaping. A stopped, traced or changed executable
+cannot qualify on that liveness estimate. A wait receipt can preserve an
+upper bound without supplying a lower bound. Polling targets 1 ms and the
+observed bracket includes delay from scheduling and status visibility.
+The clock includes time while the CLI and output handling run
+concurrently. The observer collects terminal evidence independently of
+stdout and stderr draining.
 
-Use the same version and example below for the Osmia revision and Apiary
-dashboard work. Version 1 proposes `schema_version: 1` and adds
-`session_evidence` to the existing `session`, `session_coverage`,
-`model_coverage` and `tool_coverage` fields. Implementation, export and both
-consumer acknowledgments are pending.
+The brackets use `CLOCK_REALTIME`, the same guest Unix clock used by
+rollout wall timestamps. The observer checks real-time readings against
+bracketed `CLOCK_MONOTONIC` progress and uses an absolute real-time
+timerfd armed with `TFD_TIMER_CANCEL_ON_SET` to reject discontinuities.
+Linux real-time and monotonic clocks share the system clock's frequency
+adjustment. No host clock translation enters an edge. Missing clock
+checks, contradictory observations or a lost boundary prevent
+qualification. UTC rounding widens each edge to milliseconds after
+accounting for the measured clock resolution.
 
-| Consumer | Specification status | Acknowledgment needed |
-| --- | --- | --- |
-| Osmia | The active spec requires observed boundaries. Its pending revision proposes a different cap and error basis. | Reconcile the per-run cap and error basis in the revision. Confirm the version and field mapping for local callbacks, optional fleet results and OTLP export. |
-| Apiary | The approved spec permits qualified estimates. | Confirm the same version, exact admissibility rule, unknown residual rule, and aggregate disclosure of coverage, counts and possible inflation. |
+## Schema 1 session rule
 
-For a bounded estimate, sample before and after direct spawn to obtain
-`[s0,s1]`. Preserve the bracket only when the spawn return bounds the exec
-and independent evidence confirms execution of the intended CLI. If the
-spawn can return before the intended executable starts, use a later
-observation that proves it has started as the upper bound and apply the same
-error limits. Observe the same process outside the stream reader and before
-reaping or PID reuse. On Linux a single observer could query its direct
-child with `waitid(WEXITED | WNOHANG | WNOWAIT)`. Use its no-status
-return as a liveness observation only if the placement establishes that
-it bounds exit or supplies a bound on the delay until exit is observable.
-Take the exit lower bound immediately before the last check that still
-finds the child alive, and take the exit upper bound immediately after the
-first confirmation of termination. A wait alone supplies no exit lower
-bound. Missing or delayed observations can invalidate a bracket even on a
-clean exit. A polling target supplies no bound on scheduling delay.
+Use `InvocationTiming.ValidateSession()` on received reports. Ordered
+timestamps without qualifying evidence carry no denominator. A
+`bounded_estimate` uses `execution_utc`, millisecond resolution,
+`spawn_bracket` and `child_exit_bracket` sources, estimated provenance,
+and partial session coverage. It measures the half-open outer interval
+`[s0,e1)` for independently established brackets `[s0,s1]` and
+`[e0,e1]`.
 
-Widen both brackets to include worst-case sample resolution, outward
-rounding to UTC milliseconds, clock alignment and drift. Call the widened
-exit bracket `[e0,e1]`. Accept strictly ordered non-overlapping brackets
-with `s1 < e0`. Publish the outer interval `[s0,e1)`. Its maximum
-duration inflation is `(s1-s0) + (e1-e0)`. Its maximum duration omission
-is zero under the validated bounds. Possible inclusions are time before
-exec and between exit and observation, in addition to outward clock
-uncertainty. The minimum actual lifetime is `e0-s1`, the outer interval
-duration minus maximum inflation.
+- Require `s0 <= s1 < e0 <= e1`. Launch excess is `A = s1 - s0`.
+  Exit excess is `B = e1 - e0`. The maximum duration inflation is
+  `U = A + B`. The minimum lifetime is `L = e0 - s1`.
+- Accept only when `U <= 100 ms` and `100 * U <= L`. Possible inflation
+  is zero through `U` and maximum omission is zero. The outer interval
+  can include time before exec and after termination became observable.
+  It excludes queue, provisioning, view preparation, dispatch,
+  teardown, gaps and post-exit collection or draining.
+- A verified `direct` pair uses observed `exec_event` and
+  `process_exit_event` sources and complete session coverage. Equal
+  direct boundaries can represent a proven zero. The sbx implementation
+  supplies bracketed evidence.
+- Unknown sessions stay outside the denominator. Independently observed
+  brackets remain in `session_evidence.observed` when available.
+  Calls retain available boundaries and verified durations. Reversed
+  readings appear in a call's `observed` metadata with no valid interval.
+  Out-of-range timestamps and invalid derived edges cannot invalidate
+  the rest of the report. Timestamps must fit UTC RFC3339 and signed Unix
+  nanoseconds.
 
-Cap total inflation at **100 ms and 1% of the minimum actual lifetime**,
-with both limits required per invocation. The absolute cap limits each run's
-possible excess to a tenth of a second. The relative cap limits accumulated
-inflation to 1% of the combined actual lifetime of accepted estimates and
-rejects short runs with proportionally large uncertainty. These are proposed
-dashboard precision limits. Deployment calibration is pending.
-For integer milliseconds, require `inflation_ms <= 100` and
-`100 * inflation_ms <= minimum_lifetime_ms`.
-Reject missing, overlapping, ambiguous or overly wide brackets and any
-clock with insufficient precision or unbounded error. General runner
-elapsed time includes activity outside the session and supplies neither
-boundary.
+For `[0,10000)` with `A=4` and `B=6`, the estimate qualifies. With a
+merge at 9000, model `[1000,4000)` and native `[3000,9500)`, model-first
+attribution gives 3000 ms model, 5000 ms tool and 1000 ms unknown.
+Merge clipping removes 1000 ms of session and 500 ms of tool evidence.
+The same widths qualify at 1010 ms and fail at 1009 ms. An inflation
+bound of 100 ms qualifies at a minimum lifetime of 10000 ms. A bound
+of 101 ms fails even at a minimum lifetime of 60000 ms. Missing excess
+or clock proof fails qualification on a clean exit.
 
-| Session quality | Consumer rule |
-| --- | --- |
-| `direct` | Both boundaries come from named observed sources on the same execution clock. Keep the source resolution. Only this quality can have `complete` session coverage. |
-| `bounded_estimate` | Both boundaries come from the validated outer brackets. Preserve the source, both boundary errors, precision and upper and lower duration errors. Use with `partial` session coverage and disclose the estimate count and possible inflation in the aggregate. |
-| `unknown` | Preserve any independently verified boundary or call. Exclude the session from the denominator. Treat missing or unrecognized quality as unknown, including historical and older fleet reports. |
+Call coverage is partial when evidence exists and the full set is
+unproven. Best-effort rollout and app-server events cannot establish
+complete sets or measured zero. Aggregate sessions and calls by their
+opaque identities, clipping established calls to the qualified session
+and merge boundary. Keep residual time unknown when call coverage is
+incomplete. Report estimate counts and possible excess with the shares.
+Each enclosure can increase the denominator and lower displayed call
+shares. For an aggregate use the sum of contributing inflation bounds
+capped at the counted union as an excess ceiling. Clipping and overlap
+can change the relative effect.
 
-Use fixed source and reason values. Proposed source values are
-`exec_event`, `process_exit_event`, `spawn_bracket`, `child_exit_bracket`
-and `unavailable`. Use `observed`, `estimated` or `unknown` as boundary
-provenance. Use bounded reason codes such as `missing_boundary`,
-`source_unavailable`, `clock_unverified`, `uncertainty_exceeded`,
-`coverage_unproven`, `no_evidence`, `unknown_version` and
-`unsupported_version`. Reports carry only timing, correlation, outcome and
-coverage metadata. Exclude prompts, model responses, tool inputs and results,
-raw diagnostics and free-form provider errors.
+## Capture and privacy
 
-Osmia should carry the same quality, source, bounds, coverage and opaque
-invocation and call IDs through local runs, fleet responses and export.
-Apiary should deduplicate repeated exports by invocation and call identity.
-Count only established call intervals within the session when attributing
-wall time. Assign each overlapping portion once downstream. An
-unanchored duration has no position within the session and cannot be
-added to the timeshare. Retain independent observations from failed and
-interrupted runs. Show missing sessions and excluded observations in
-coverage and sample counts. Complete model or tool coverage requires
-proof of a lossless accounting of all calls and established intervals.
-Measured zero also requires affirmative proof of an empty set. The
-unattributed session time stays unknown when either call signal is
-incomplete. Unassigned time in the uncertain edges of estimated sessions
-stays unknown even with complete call coverage. Only covered residual time
-can count as other activity.
+Raw rollout recording is enabled only for supported versions, with no
+existing rollout variable, and with a private 0700 guest directory
+outside session, view, scratch, repository and returned mounts. The
+guest reader opens regular files without following symlinks and rejects
+multiply linked files. It reads incrementally with limits of 32 MiB,
+256 KiB per record, 64 bundles and 16,000 records. Limits apply to
+extraction. The CLI controls how much raw data it writes inside the
+guest. Diagnostic I/O and the observer's polling and parsing add cost.
 
-A direct session report would use `quality: direct` with `observed`
-provenance, `exec_event` and `process_exit_event` sources and
-`session_coverage.level: complete`. The model and tool coverage fields
-still reflect their own evidence.
+An invocation key travels on the existing interactive stdin before
+the first RPC. Linux protects the observer's process memory and the key
+stays out of the CLI environment. The observer authenticates bounded,
+sequenced metadata frames on the existing stderr channel. The runner
+removes authenticated frames from ordinary stderr and keeps the
+app-server transcript. Frame authentication protects the timing channel
+from ordinary CLI stderr and replay. Provider observations remain
+best-effort measurements from the sandbox and CLI. Only allowlisted
+timestamps, durations, status and opaque correlation aliases leave
+the guest. The observer deletes its private directory on normal
+return, and hard sandbox removal discards it. Incremental timing
+already received survives interruption.
 
-The synthetic exchange below shows a 12,000 ms outer interval with at most
-28 ms inflation and a minimum actual lifetime of 11,972 ms. It includes an
-anchored model request, an unanchored MCP duration and a failed invocation
-with no usable session interval. The example contributes 12,000 ms of
-estimated session time, 1,500 ms of model time and 10,500 ms of unknown time.
-Neither tool time nor other activity has a measurement in this example.
+## Shared exchange
+
+This synthetic 12,000 ms enclosure has `A=12`, `B=16`, `U=28` and
+`L=11972`. It contributes one measured unit and one estimate.
+The model gets 1500 ms (12.5%) and unknown gets 10500 ms (87.5%).
+The unanchored 25 ms MCP duration supplies partial execution evidence.
+The failed sibling adds coverage only. Tool and other slices have
+no measurement in this example.
 
 ```json
 [
@@ -196,6 +163,7 @@ Neither tool time nor other activity has a measurement in this example.
     },
     "session_evidence": {
       "quality": "bounded_estimate",
+      "clock": "execution_utc",
       "resolution_ms": 1,
       "start": {"source": "spawn_bracket", "provenance": "estimated", "max_early_ms": 12},
       "end": {"source": "child_exit_bracket", "provenance": "estimated", "max_late_ms": 16},
@@ -241,106 +209,42 @@ Neither tool time nor other activity has a measurement in this example.
 
 ## Rollout verification
 
-1. Confirm the service and every active fleet class in the deployment
-   inventory. Record both consumers' acknowledgment of the same contract
-   version and example. If a required path cannot provide trustworthy
-   private timing with its existing confinement, identify a supported
-   placement or raise the missing guarantee and its impact on the session
-   denominator or call slices for an owner scope decision.
-2. Verify the agentcore implementation on the confirmed paths with Dagger
-   tests and applicable confinement checks. Record the passing full pushed
-   Dagger gate for the exact delivery commit. The dependency order is
-   agentcore, Osmia local and fleet transport and OTLP export, then Apiary
-   ingestion and dashboards.
-3. After integration, observe a real Codex run contributing to a merged
-   unit through the confirmed service and each active fleet class. Follow
-   its usable session, model request and execution-anchored tool timing
-   from agentcore through Osmia export and ClickHouse to **Agent roles v2**
-   and **Factory work v2**. Check the quality, coverage, estimate count and
-   possible inflation shown in the aggregates. Record the observed build
-   and placement, timing source and bounds, outcome, and sanitized evidence
-   of the timing at each stage. Keep raw diagnostics, secrets and individual
-   workstream, unit and worker identifiers out of the published evidence.
+1. Run the agentcore gate locally in Dagger and record the full pushed
+   Dagger gate on the exact delivery commit. The focused timing fixtures
+   run inside the same test runtime.
 
-The example and Dagger fixtures are candidate evidence. The deployment and
-Grafana demonstration are pending.
+   ```sh
+   dagger call test-runtime \
+     with-directory --path /src --source . --exclude .git \
+     with-workdir --path /src \
+     with-exec --args=go,test,-count=1,-run,'^TestTiming',-v,./agent \
+     combined-output
+   ```
 
-## Historical probe evidence
+2. Release agentcore, pin it in Osmia, verify local export and mixed-version
+   fleet transport, then verify Apiary ingestion and the panel queries.
+   The shared exchange and fixtures establish the schema and source
+   behavior with scripted data.
+3. On Ilus local and Mac.belt sbx, record the guest and template identity,
+   installed Codex version and resolved executable, observer and private
+   storage availability, MCP route, clock, measured uncertainty and losses.
+   Check any newly active placement the same way.
+4. Follow a real merged Codex unit for each path through the callback,
+   accepted fleet result where applicable, OTLP, ClickHouse and
+   **Agent roles v2** and **Factory work v2**. Show usable session,
+   model and tool time, coverage, estimate counts and excess limits, and
+   shares and means. Check interruption, short-run rejection, grants and
+   cleanup. Record only sanitized observations and aggregates.
 
-The sections below describe the earlier clock and Claude investigations.
-The Codex deployment decision relies on the support matrix above. Required
-tests and regressions run in Dagger.
+The deployment and Grafana observations require the integrated release.
 
-## Execution clock by placement
+## Historical clock research
 
-| Placement | Evidence | What still needs verification |
-| --- | --- | --- |
-| Linux host | On Linux 7.0.14, an unprivileged process with `perf_event_paranoid=2` and no seccomp filter armed task events before exec. It read distinct exec, leader exit and final thread exit timestamps after the child had already exited. The same check passed in the Debian 6.12.122 VM at level 2. | Confirm the worker's policy, kernel and syscall access. The Debian VM default of 3 denied the syscall. A Dagger container at level 2 with a seccomp filter returned `EPERM`. That run establishes the denial without isolating its source. |
-| Linux with Landlock | The same two kernels passed with a real Landlock domain that permits the fixture binary and denies an unrelated file read. The observer opened and mapped the events after applying the domain. The VM ran both probes as UID 65534 with zero effective capabilities. | Repeat with the worker's LSM and seccomp settings and its existing grants. The fixture uses a static binary and does not exercise the runner's actual launch path. |
-| macOS host | XNU `xnu-11215.81.4` stores `ri_proc_exit_abstime` during process teardown before exposing the child as a zombie. `proc_pid_rusage` looks up the live process or zombie and applies a same-user security check. | Pre-reap access, launch uncertainty and conversion to UTC remain unverified. |
-| macOS with Seatbelt | The runner passes the original CLI command to `sandbox-exec` with its generated profile. Successful wrapper launch does not establish that the CLI launched. | Access to the candidate XNU clock sources inside the profile remains unverified. Both session boundaries stay unknown. |
-| Linux sbx guest | The Dagger VM exercises the Linux clock source in a guest. Fake-sbx tests cover the ordinary launch when the rollout shell is unavailable and preserve call evidence after sandbox removal. The runner reports unknown session boundaries. | Production kernel policy, seccomp, executable availability and guest clock still need deployment evidence. The fake engine uses the test host's clock and has no guest security policy. |
-
-### Linux source and checks
-
-The probe stops its own child on a pipe before exec. It opens an unprivileged
-task-scoped `PERF_COUNT_SW_DUMMY` event with `comm`, `comm_exec`, `task`,
-`sample_id_all`, `PERF_SAMPLE_TIME` and `CLOCK_REALTIME`. Linux v6.12
-selects `ktime_get_real_ns` for that clock. The software PMU supports the
-clock. The COMM trailer and EXIT body both read the event clock, including
-after inheritance. These timestamps use the same Unix time base as the
-workload's wall-clock marker, Codex rollout `wall_time_unix_ms` and Claude
-OTLP log and span timestamps. This checks the clock convention and the local
-fixture. Cross-source alignment on a deployed agent remains unmeasured.
-[Linux perf implementation](https://github.com/torvalds/linux/blob/v6.12/kernel/events/core.c) · [perf record layout](https://github.com/torvalds/linux/blob/v6.12/include/uapi/linux/perf_event.h) · [Codex 0.136.0 event clock](https://github.com/openai/codex/blob/rust-v0.136.0/codex-rs/rollout-trace/src/raw_event.rs#L37) · [Claude event timestamps](https://code.claude.com/docs/en/monitoring-usage#api-request-event)
-
-Linux rejects mmap of an inherited per-task event. The probe maps a separate
-non-inheriting ring for the same task and clock. It directs output there with
-`PERF_EVENT_IOC_SET_OUTPUT`. Thread-only inheritance collects sibling records
-without attaching to forked descendant processes. The probe waits for the
-leader exit record before releasing the other thread. The second thread writes
-a wall-clock marker and exits. The fixture checks the latter timestamp against
-that marker and the independent `waitid(WNOWAIT)` upper bound, with a further
-200 ms delay before reading the final record. Sampling at wait or read would
-fail that check. The measured exit is the kernel's task-exit event during
-teardown. A future reader must account for every thread and use the last such
-event after group completion. A lone leader exit is insufficient. [Linux exit path](https://github.com/torvalds/linux/blob/v6.12/kernel/exit.c) · [Event ring](https://github.com/torvalds/linux/blob/v6.12/kernel/events/ring_buffer.c)
-
-`COMM_EXEC` dates the image change. The failed-exec fixture also checks the
-close-on-exec channel for an error, which excludes a missing or inaccessible
-binary. Its successful fixture checks that application code ran. Linux can
-emit `COMM_EXEC` before a fatal failure in the remainder of exec, so production
-collection would need successful execution evidence and must reject ambiguous
-image changes. `sched_process_exec` is later in the kernel path. This probe did
-not verify access to that tracepoint. Keep any boundary unknown if the source
-cannot identify the CLI, the thread set is incomplete, events are lost or the
-clock is ambiguous. The probe leaves the ring tail in place and rejects a
-nearly full ring, including when there is no room for a final loss record. An
-absolute real-time timer with `TFD_TIMER_CANCEL_ON_SET` rejects observed
-discontinuous clock changes. The VM checks this in a separate scenario
-that changes only the disposable guest's wall clock. [Linux exec path](https://github.com/torvalds/linux/blob/v6.12/fs/exec.c) · [Linux timerfd implementation](https://github.com/torvalds/linux/blob/v6.12/fs/timerfd.c)
-
-Run the Linux checks in a networkless test VM through Dagger. Its init
-configures a second perf policy only for the disposable VM. The probe uses
-a bounded ring, two perf descriptors and a timer per process. Production
-volume, scheduling cost and lossy delivery under load remain unmeasured.
-
-```sh
-dagger core container from --address golang:1.26-trixie \
-  with-directory --path /src --source . --exclude .git \
-  with-exec --args=sh,/src/agent/testdata/execution-clock/linux-vm.sh \
-  combined-output
-```
-
-In sbx a suitable helper would have to arm the guest source before exec and
-keep its records scoped to the direct CLI and its threads. It could deliver
-only validated timestamps and disposition over an invocation-scoped channel
-before removal. A granted session directory is an option only if its owner
-can keep evidence private and prevent other invocations or the CLI from
-modifying it. Missing delivery, termination of the observer or an arbitrary
-template without the helper leaves the corresponding boundaries unknown.
-Host filesystem timestamps and the sbx client's dispatch and removal clock
-provide no guest exit evidence.
+The probes at revision `19d5b0c` examined more direct process sources.
+Linux task perf events distinguished exec, leader exit and final thread
+exit on a guest kernel with suitable permissions. Default policies in
+the VM and Dagger denied access in some configurations. The shipping
+sbx observer uses ordinary child status. [Linux wait path](https://github.com/torvalds/linux/blob/v6.12/kernel/exit.c) · [Linux timerfd](https://github.com/torvalds/linux/blob/v6.12/fs/timerfd.c)
 
 ### Darwin clock research
 
@@ -351,58 +255,3 @@ notifications. A process creation timestamp can predate CLI exec. Pre-reap
 access, UTC conversion and use under Seatbelt remain unverified. Dagger
 can verify profile generation and launch wiring. It cannot exercise
 macOS kernel enforcement. [XNU exit accounting](https://github.com/apple-oss-distributions/xnu/blob/xnu-11215.81.4/bsd/kern/kern_exit.c#L2045-L2058) · [XNU process information permissions](https://github.com/apple-oss-distributions/xnu/blob/xnu-11215.81.4/bsd/kern/proc_info.c#L3763-L3789) · [XNU calendar notification](https://github.com/apple-oss-distributions/xnu/blob/xnu-11215.81.4/osfmk/kern/host_notify.c) · [Mach absolute time](https://developer.apple.com/documentation/kernel/1462446-mach_absolute_time)
-
-## Historical Claude Code research
-
-The upstream 2.1.349 changelog identifies the fix for missing per-try
-`api_request` events. The historical fixture simulated 2.1.353, which includes the fix.
-The 2.1.321 template floor does not establish stopped and retried attempt
-coverage. `claude_code.llm_request` includes retries. The tool body is
-`claude_code.tool.execution`, separate from permission wait. A completed
-flush can still omit events because export is batched and bounded. Keep
-verified observations partial, and keep absent signals unknown. [Pinned Claude Code changelog](https://github.com/anthropics/claude-code/blob/v2.1.353/CHANGELOG.md#21349) · [Claude telemetry signal documentation](https://code.claude.com/docs/en/monitoring-usage#traces-beta) · [Flush behavior](https://code.claude.com/docs/en/agent-sdk/observability#telemetry-batching-and-flush)
-
-| Placement | Who can change effective settings through flush | Production evidence |
-| --- | --- | --- |
-| Host | The caller selects the invocation environment. User and administrator settings, cached policy, the policy service, gateway and Enterprise Admin Console can still apply. | No private routing or capture guarantee. A loopback listener alone cannot limit which exporters receive a copy or keep another process with access to credentials out. |
-| Landlock | The worker controls inherited file access. Claude can still use eligible credentials and network services to obtain remote policy. The operator can change readable managed files. | No private guarantee. The Landlock domain is a filesystem restriction. |
-| Seatbelt | The worker supplies the filesystem profile. macOS management and eligible network policy remain outside its authority. | No private guarantee. The runner's profile leaves Mach services and networking available. |
-| sbx | Agentcore chooses forwarded variables and grants. The sandbox template, credential proxy, eligible CLI identity and policy services still govern the effective settings. | No private guarantee. A host port grant does not lock the route or content settings. A guest-local receiver could keep raw events inside the guest only after policy guarantees are established. |
-
-A capable worker would need an existing approved provider mode and a
-protected executable pinned to a reviewed build. Direct Bedrock is a
-candidate because Anthropic documents that explicit provider selection can
-skip claude.ai settings fetch. Gateway sign-in can supply its own remote
-policy even with a third-party provider. Selection needs proof for the
-actual invocation, not a startup snapshot. The worker would need authority
-to protect the executable, provider identity and endpoint, config
-directory, user and project inputs, and managed files and drop-ins for
-the full run. It would need explicit control of cached and refreshed
-policy, MDM, credential helpers, proxy configuration, and console
-enrollment. Project-level exporter variables are ignored by documented
-builds, with versioned rules for which other variables can be set there.
-[Claude managed settings](https://code.claude.com/docs/en/managed-settings#how-claude-code-combines-managed-sources) · [Provider eligibility and policy delivery](https://code.claude.com/docs/en/server-managed-settings#platform-availability) · [Bedrock credential sources](https://code.claude.com/docs/en/amazon-bedrock#3-configure-aws-credentials) · [Enterprise console settings](https://claude.com/docs/third-party/claude-desktop/admin-console-claude-code)
-
-The worker would also need to demonstrate control of generic and
-per-signal destinations, protocols and headers, header helpers, proxy
-routing, detailed beta tracing and alternate exporters including console.
-It would need to keep prompt, response, tool input, tool output and raw
-body capture disabled, including raw body file mode on builds that offer
-it. Collection would need an authenticated receiver scoped to one
-invocation on the execution machine and concurrency evidence that
-another invocation cannot submit to it. The receiver would parse only
-timing metadata and close at the end of the invocation, including
-interruption. Export and parsing add batching time, local I/O and memory
-costs that need observation on the supported worker. The historical
-fixture checked authentication, extraction, redaction and cleanup with a
-scripted exporter. Claude timing is deferred. The current policy
-regression exercises ordinary Claude execution with existing caller
-settings and opt-in requested. [Claude exporter precedence and content settings](https://code.claude.com/docs/en/monitoring-usage#how-managed-settings-lock-the-otlp-destination)
-
-```sh
-dagger call test-runtime \
-  with-directory --path /src --source . --exclude .git \
-  with-workdir --path /src \
-  with-exec --args=go,test,-count=1,-run,'^TestTiming',-v,./agent \
-  combined-output
-```

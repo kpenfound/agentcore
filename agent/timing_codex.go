@@ -3,6 +3,8 @@ package agent
 import (
 	"bufio"
 	"cmp"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"io"
 	"os"
@@ -161,14 +163,15 @@ func codexTimingOutcome(status string) TimingOutcome {
 }
 
 type codexRawEvent struct {
-	Schema   int    `json:"schema_version"`
-	Seq      uint64 `json:"seq"`
-	WallTime int64  `json:"wall_time_unix_ms"`
-	Rollout  string `json:"rollout_id"`
-	Thread   string `json:"thread_id"`
-	Turn     string `json:"codex_turn_id"`
-	runtime  codexRuntimeEvidence
-	Payload  struct {
+	Schema         int    `json:"schema_version"`
+	Seq            uint64 `json:"seq"`
+	WallTime       int64  `json:"wall_time_unix_ms"`
+	Rollout        string `json:"rollout_id"`
+	Thread         string `json:"thread_id"`
+	Turn           string `json:"codex_turn_id"`
+	runtime        codexRuntimeEvidence
+	runtimePayload *codexRuntimePayload
+	Payload        struct {
 		Type       string `json:"type"`
 		Root       string `json:"root_thread_id"`
 		Thread     string `json:"thread_id"`
@@ -179,6 +182,7 @@ type codexRawEvent struct {
 		ModelCall  string `json:"model_visible_call_id"`
 		CodeTool   string `json:"code_mode_runtime_tool_id"`
 		MCP        string `json:"mcp_call_id"`
+		Bridge     string `json:"bridge"`
 		Kind       struct {
 			Type string `json:"type"`
 		} `json:"kind"`
@@ -258,11 +262,72 @@ func (t *codexTiming) readRollout(storage *timingStorage, version string) {
 	}
 }
 
+type codexRolloutReader struct {
+	rollout   codexRollout
+	id        string
+	seen      map[uint64]int
+	conflicts map[uint64]bool
+	next      uint64
+}
+
+func newCodexRolloutReader() *codexRolloutReader {
+	return &codexRolloutReader{seen: make(map[uint64]int), conflicts: make(map[uint64]bool), next: 1}
+}
+
+func (r *codexRolloutReader) add(event codexRawEvent) {
+	if event.Schema != 1 || event.Seq == 0 || event.Rollout == "" {
+		r.rollout.incomplete = true
+		return
+	}
+	if r.id == "" {
+		r.id = event.Rollout
+	}
+	if r.id != event.Rollout || len(r.seen) >= codexRecordLimit {
+		r.rollout.incomplete = true
+		return
+	}
+	if i, ok := r.seen[event.Seq]; ok {
+		prior := r.rollout.events[i]
+		if prior.Payload != event.Payload || prior.WallTime != event.WallTime ||
+			prior.scope() != event.scope() || !sameRuntimePayload(prior.runtimePayload, event.runtimePayload) {
+			r.rollout.incomplete = true
+			r.conflicts[event.Seq] = true
+		}
+		return
+	}
+	if event.Seq != r.next {
+		r.rollout.incomplete = true
+	}
+	r.next = event.Seq + 1
+	r.seen[event.Seq] = len(r.rollout.events)
+	r.rollout.events = append(r.rollout.events, event)
+}
+
+func (r *codexRolloutReader) finish() codexRollout {
+	rollout := r.rollout
+	rollout.events = slices.DeleteFunc(rollout.events, func(e codexRawEvent) bool { return r.conflicts[e.Seq] })
+	for _, event := range rollout.events {
+		if event.Payload.Type == "rollout_started" {
+			if rollout.root != "" && rollout.root != event.Payload.Root {
+				return codexRollout{incomplete: true}
+			}
+			rollout.root = event.Payload.Root
+		}
+	}
+	if rollout.root == "" && r.id != "" {
+		// The writer uses the root thread ID as rollout_id even when
+		// the RolloutStarted append fails.
+		rollout.root = r.id
+		rollout.incomplete = true
+	}
+	if rollout.incomplete {
+		slices.SortFunc(rollout.events, func(a, b codexRawEvent) int { return cmp.Compare(a.Seq, b.Seq) })
+	}
+	return rollout
+}
+
 func readCodexRollout(input io.Reader) codexRollout {
-	var rollout codexRollout
-	var rolloutID string
-	seen := make(map[uint64]bool)
-	var next uint64 = 1
+	reader := newCodexRolloutReader()
 	r := bufio.NewReaderSize(input, codexLineLimit)
 	for {
 		line, err := r.ReadSlice('\n')
@@ -270,53 +335,24 @@ func readCodexRollout(input io.Reader) codexRollout {
 			break
 		}
 		if err == bufio.ErrBufferFull {
-			rollout.incomplete = true
+			reader.rollout.incomplete = true
 			for err == bufio.ErrBufferFull {
 				_, err = r.ReadSlice('\n')
 			}
 			continue
 		}
 		if err != nil {
-			rollout.incomplete = true
-			if err != io.EOF {
-				break
-			}
+			reader.rollout.incomplete = true
+			break
 		}
 		var event codexRawEvent
-		if json.Unmarshal(line, &event) != nil || event.Schema != 1 || event.Seq == 0 || event.Rollout == "" {
-			rollout.incomplete = true
+		if json.Unmarshal(line, &event) != nil {
+			reader.rollout.incomplete = true
 			continue
 		}
-		if rolloutID == "" {
-			rolloutID = event.Rollout
-		}
-		if rolloutID != event.Rollout || len(seen) >= codexRecordLimit {
-			rollout.incomplete = true
-			continue
-		}
-		if seen[event.Seq] {
-			continue
-		}
-		if event.Seq != next {
-			rollout.incomplete = true
-		}
-		seen[event.Seq] = true
-		next = event.Seq + 1
-		if event.Payload.Type == "rollout_started" {
-			rollout.root = event.Payload.Root
-		}
-		rollout.events = append(rollout.events, event)
+		reader.add(event)
 	}
-	if rollout.root == "" && rolloutID != "" {
-		// The writer uses the root thread ID as rollout_id even when
-		// the RolloutStarted append fails.
-		rollout.root = rolloutID
-		rollout.incomplete = true
-	}
-	if rollout.incomplete {
-		slices.SortFunc(rollout.events, func(a, b codexRawEvent) int { return cmp.Compare(a.Seq, b.Seq) })
-	}
-	return rollout
+	return reader.finish()
 }
 
 type codexRuntimeEvidence struct {
@@ -363,25 +399,51 @@ func (e codexRawEvent) readToolRuntime(payloads *os.File, budget *int64, version
 	if err != nil || int64(len(raw)) == limit {
 		return evidence
 	}
-	var p struct {
-		Call         string    `json:"call_id"`
-		Turn         string    `json:"turn_id"`
-		Source       string    `json:"source"`
-		Process      string    `json:"process_id"`
-		Status       string    `json:"status"`
-		Start        int64     `json:"started_at_ms"`
-		End          int64     `json:"completed_at_ms"`
-		Invocation   *struct{} `json:"invocation"`
-		Sender       string    `json:"sender_thread_id"`
-		AutoApproved *bool     `json:"auto_approved"`
-		Success      *bool     `json:"success"`
-		Duration     *struct {
-			Seconds int64 `json:"secs"`
-			Nanos   int64 `json:"nanos"`
-		} `json:"duration"`
+	var p codexRuntimePayload
+	if json.Unmarshal(raw, &p) != nil {
+		return evidence
 	}
-	if json.Unmarshal(raw, &p) != nil || p.Call == "" || p.Call != e.Payload.Tool ||
-		p.Turn != "" && p.Turn != e.scope().turn {
+	return e.toolRuntime(p, version)
+}
+
+type codexRuntimePayload struct {
+	Call         string    `json:"call_id"`
+	Turn         string    `json:"turn_id"`
+	Source       string    `json:"source"`
+	Process      string    `json:"process_id"`
+	Status       string    `json:"status"`
+	Start        int64     `json:"started_at_ms"`
+	End          int64     `json:"completed_at_ms"`
+	Invocation   *struct{} `json:"invocation"`
+	Sender       string    `json:"sender_thread_id"`
+	AutoApproved *bool     `json:"auto_approved"`
+	Success      *bool     `json:"success"`
+	Duration     *struct {
+		Seconds int64 `json:"secs"`
+		Nanos   int64 `json:"nanos"`
+	} `json:"duration"`
+}
+
+func sameRuntimePayload(a, b *codexRuntimePayload) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return a.Call == b.Call && a.Turn == b.Turn && a.Source == b.Source && a.Process == b.Process &&
+		a.Status == b.Status && a.Start == b.Start && a.End == b.End && a.Sender == b.Sender &&
+		equalOptional(a.Invocation, b.Invocation) && equalOptional(a.AutoApproved, b.AutoApproved) &&
+		equalOptional(a.Success, b.Success) && equalOptional(a.Duration, b.Duration)
+}
+
+func equalOptional[T comparable](a, b *T) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
+}
+
+func (e codexRawEvent) toolRuntime(p codexRuntimePayload, version string) codexRuntimeEvidence {
+	var evidence codexRuntimeEvidence
+	if p.Call == "" || p.Call != e.Payload.Tool || p.Turn != "" && p.Turn != e.scope().turn {
 		return evidence
 	}
 	start := e.Payload.Type == "tool_call_runtime_started"
@@ -436,9 +498,56 @@ type codexRuntimeTool struct {
 	runtime    []codexRawEvent
 }
 
-type codexModelKey struct {
+type codexModelID struct {
 	compaction bool
 	id         string
+}
+
+func (e codexRawEvent) modelID() codexModelID {
+	if id := e.Payload.Compaction; id != "" {
+		return codexModelID{compaction: true, id: id}
+	}
+	return codexModelID{id: e.Payload.Inference}
+}
+
+type codexModelKey struct {
+	scope codexScope
+	id    codexModelID
+}
+
+type codexModelTiming struct {
+	call          CallTiming
+	startConflict bool
+	endConflict   bool
+}
+
+func (m *codexModelTiming) observe(at time.Time, start bool, outcome TimingOutcome) bool {
+	if at.IsZero() {
+		if !start && !m.endConflict && m.call.Outcome == "" {
+			m.call.Outcome = outcome
+		}
+		return false
+	}
+	boundary, conflict := &m.call.Interval.EndedAt, &m.endConflict
+	if start {
+		boundary, conflict = &m.call.Interval.StartedAt, &m.startConflict
+	}
+	if *conflict {
+		return false
+	}
+	if !boundary.IsZero() && (!boundary.Equal(at) || !start && m.call.Outcome != outcome) {
+		*conflict = true
+		*boundary = time.Time{}
+		if !start {
+			m.call.Outcome = ""
+		}
+		return false
+	}
+	*boundary = at
+	if !start {
+		m.call.Outcome = outcome
+	}
+	return true
 }
 
 func (t *codexTiming) collect(inv *invocationTiming) ([]TimingReason, []TimingReason) {
@@ -461,7 +570,7 @@ func (t *codexTiming) collect(inv *invocationTiming) ([]TimingReason, []TimingRe
 		if !allowed[key.codexScope] || matched[key] || !item.hasDuration() {
 			continue
 		}
-		inv.addCall(CallTiming{Kind: item.kind, ReportedDurationMS: item.duration, Outcome: item.outcome})
+		inv.addCall(CallTiming{Kind: item.kind, ReportedDurationMS: item.duration, Outcome: item.outcome, Source: "app_server_duration"})
 	}
 	if t.incomplete || !t.closed || inv.report.Outcome != TimingSucceeded {
 		model = append(model, TimingIncompleteSource)
@@ -516,10 +625,24 @@ func (r *codexRollout) collect(t *codexTiming, inv *invocationTiming, allowed ma
 
 	tools := make(map[codexItemKey]*codexRuntimeTool)
 	toolOrder := make([]codexItemKey, 0)
-	models := make(map[codexModelKey]*CallTiming)
+	models := make(map[codexModelKey]*codexModelTiming)
 	modelOrder := make([]codexModelKey, 0)
+	modelScopes := make(map[codexModelID]codexScope)
+	for _, event := range r.events {
+		s := event.scope()
+		if id := event.modelID(); allowed[s] && id.id != "" {
+			if prior, ok := modelScopes[id]; ok && prior != s {
+				modelScopes[id] = codexScope{}
+			} else {
+				modelScopes[id] = s
+			}
+		}
+	}
 	var model, tool []TimingReason
+	var invalidModel bool
 	correlations := make(map[string][]string)
+	bridges := make(map[string]string)
+	bridgeOwners := make(map[string]string)
 	var closed bool
 	for _, event := range r.events {
 		p := event.Payload
@@ -529,7 +652,22 @@ func (r *codexRollout) collect(t *codexTiming, inv *invocationTiming, allowed ma
 		}
 		if p.Type == "mcp_tool_call_correlation_assigned" && p.Tool != "" && p.MCP != "" {
 			// These records carry no thread/turn context in either schema.
-			correlations[p.Tool] = append(correlations[p.Tool], p.MCP)
+			if !slices.Contains(correlations[p.Tool], p.MCP) {
+				correlations[p.Tool] = append(correlations[p.Tool], p.MCP)
+			}
+			bridge := p.Bridge
+			if inv.guest == nil {
+				bridge = MCPBridgeCorrelation(inv.report.ID, p.MCP)
+			}
+			if owner, found := bridgeOwners[p.MCP]; found && owner != p.Tool {
+				bridges[p.MCP] = ""
+			} else {
+				bridges[p.MCP] = bridge
+				bridgeOwners[p.MCP] = p.Tool
+			}
+		}
+		if event.runtimePayload != nil {
+			event.runtime = event.toolRuntime(*event.runtimePayload, inv.report.Version)
 		}
 		if !allowed[s] && (s != codexScope{} || p.Inference == "" && p.Compaction == "") {
 			continue
@@ -540,42 +678,37 @@ func (r *codexRollout) collect(t *codexTiming, inv *invocationTiming, allowed ma
 			closed = closed || s == root
 		case "inference_started", "inference_completed", "inference_failed", "inference_cancelled",
 			"compaction_request_started", "compaction_request_completed", "compaction_request_failed":
-			key := codexModelKey{id: p.Inference}
-			if p.Compaction != "" {
-				key = codexModelKey{compaction: true, id: p.Compaction}
-			}
-			if key.id == "" {
+			id := event.modelID()
+			if id.id == "" {
 				continue
 			}
+			if s == (codexScope{}) {
+				s = modelScopes[id]
+			}
+			if !allowed[s] {
+				continue
+			}
+			key := codexModelKey{scope: s, id: id}
 			call := models[key]
 			if call == nil {
-				if !allowed[s] {
-					// Terminal records without scope may close a known
-					// call, but cannot identify their own turn.
-					continue
-				}
-				call = &CallTiming{Kind: TimingModel}
+				call = &codexModelTiming{call: CallTiming{Kind: TimingModel, Source: "rollout_inference"}}
 				models[key] = call
 				modelOrder = append(modelOrder, key)
 			}
+			var outcome TimingOutcome
+			start := p.Type == "inference_started" || p.Type == "compaction_request_started"
 			switch p.Type {
-			case "inference_started", "compaction_request_started":
-				if call.Interval.StartedAt.IsZero() {
-					call.Interval.StartedAt = at
-				}
-			default:
-				if call.Interval.EndedAt.IsZero() {
-					call.Interval.EndedAt = at
-					switch p.Type {
-					case "inference_completed", "compaction_request_completed":
-						call.Outcome = TimingSucceeded
-					case "inference_failed", "compaction_request_failed":
-						call.Outcome = TimingFailed
-					case "inference_cancelled":
-						call.Outcome = TimingCancelled
-					}
-				}
+			case "inference_completed", "compaction_request_completed":
+				outcome = TimingSucceeded
+			case "inference_failed", "compaction_request_failed":
+				outcome = TimingFailed
+			case "inference_cancelled":
+				outcome = TimingCancelled
 			}
+			if !call.observe(at, start, outcome) {
+				invalidModel = true
+			}
+
 		case "tool_call_started", "tool_call_runtime_started", "tool_call_runtime_ended":
 			if p.Tool == "" {
 				continue
@@ -597,7 +730,13 @@ func (r *codexRollout) collect(t *codexTiming, inv *invocationTiming, allowed ma
 		}
 	}
 	for _, key := range modelOrder {
-		inv.addCall(*models[key])
+		call := models[key].call
+		if call.Outcome != "" || !call.Interval.StartedAt.IsZero() || !call.Interval.EndedAt.IsZero() {
+			inv.addCall(call)
+		}
+	}
+	if invalidModel {
+		model = append(model, TimingIncompleteSource)
 	}
 	aliases := make(map[codexItemKey]codexItemKey)
 	for _, key := range toolOrder {
@@ -626,7 +765,7 @@ func (r *codexRollout) collect(t *codexTiming, inv *invocationTiming, allowed ma
 	}
 	for _, key := range toolOrder {
 		call := tools[key]
-		if call != nil && !call.collect(t, key, aliases, correlations, inv, matched) {
+		if call != nil && !call.collect(t, key, aliases, correlations, bridges, inv, matched) {
 			tool = append(tool, TimingIncompleteSource)
 		}
 	}
@@ -642,18 +781,32 @@ func (item codexItemTiming) hasDuration() bool {
 }
 
 func (tool *codexRuntimeTool) collect(t *codexTiming, key codexItemKey, aliases map[codexItemKey]codexItemKey,
-	correlations map[string][]string, inv *invocationTiming, matched map[codexItemKey]bool) bool {
+	correlations map[string][]string, bridges map[string]string, inv *invocationTiming, matched map[codexItemKey]bool) bool {
 	ids := []string{key.id}
 	for _, id := range tool.aliases {
 		if alias := aliases[codexItemKey{key.codexScope, id}]; alias == key && !slices.Contains(ids, id) {
 			ids = append(ids, id)
 		}
 	}
+	var bridgeIDs []string
 	for _, id := range ids {
-		if bridge := correlations[id]; len(bridge) != 0 {
-			tool.mcp = true
-			ids = append(ids, bridge...)
+		for _, bridge := range correlations[id] {
+			if !slices.Contains(bridgeIDs, bridge) {
+				bridgeIDs = append(bridgeIDs, bridge)
+			}
 		}
+	}
+	if len(bridgeIDs) != 0 {
+		tool.mcp = true
+		for _, id := range bridgeIDs {
+			if !slices.Contains(ids, id) {
+				ids = append(ids, id)
+			}
+		}
+	}
+	correlation := ""
+	if len(bridgeIDs) == 1 {
+		correlation = bridges[bridgeIDs[0]]
 	}
 	var item codexItemTiming
 	for _, id := range ids {
@@ -693,16 +846,17 @@ func (tool *codexRuntimeTool) collect(t *codexTiming, key codexItemKey, aliases 
 			pending = CallTiming{}
 		case tool.mcp && e.kind == TimingMCPTool && e.duration != nil:
 			if mcp.ReportedDurationMS == nil {
-				mcp = CallTiming{Kind: TimingMCPTool, ReportedDurationMS: e.duration, Outcome: e.outcome}
+				mcp = CallTiming{Kind: TimingMCPTool, ReportedDurationMS: e.duration, Outcome: e.outcome, Source: "rollout_runtime"}
 			}
 		case !tool.mcp && e.kind == TimingNativeTool && event.Payload.Type == "tool_call_runtime_started":
 			if !pending.Interval.StartedAt.IsZero() && !pending.Interval.StartedAt.Equal(e.at) {
 				calls = append(calls, pending)
 			}
-			pending = CallTiming{Kind: TimingNativeTool, Interval: TimingInterval{StartedAt: e.at}}
+			pending = CallTiming{Kind: TimingNativeTool, Interval: TimingInterval{StartedAt: e.at}, Source: "rollout_runtime"}
 		case !tool.mcp && e.kind == TimingNativeTool:
 			if !e.at.IsZero() || e.duration != nil || !pending.Interval.StartedAt.IsZero() {
 				pending.Kind = TimingNativeTool
+				pending.Source = "rollout_runtime"
 				pending.Interval.EndedAt, pending.ReportedDurationMS, pending.Outcome = e.at, e.duration, e.outcome
 				calls = append(calls, pending)
 			}
@@ -715,8 +869,11 @@ func (tool *codexRuntimeTool) collect(t *codexTiming, key codexItemKey, aliases 
 	if mcp.ReportedDurationMS != nil {
 		calls = append(calls, mcp)
 	}
+	if len(calls) == 0 && tool.mcp && correlation != "" && !item.hasDuration() {
+		calls = append(calls, CallTiming{Kind: TimingMCPTool, Source: "rollout_bridge"})
+	}
 	if len(calls) == 0 && item.hasDuration() {
-		calls = append(calls, CallTiming{Kind: item.kind, ReportedDurationMS: item.duration, Outcome: item.outcome})
+		calls = append(calls, CallTiming{Kind: item.kind, ReportedDurationMS: item.duration, Outcome: item.outcome, Source: "app_server_duration"})
 	}
 	seenIntervals := make(map[TimingInterval]bool)
 	for _, call := range calls {
@@ -728,16 +885,27 @@ func (tool *codexRuntimeTool) collect(t *codexTiming, key codexItemKey, aliases 
 				call.Outcome = item.outcome
 			}
 		}
+		if call.Kind == TimingMCPTool {
+			call.MCPCorrelation = correlation
+		}
 		if call.Kind == TimingNativeTool && call.ReportedDurationMS != nil {
 			duration := time.Duration(*call.ReportedDurationMS) * time.Millisecond
 			switch {
 			case call.Interval.StartedAt.IsZero() && !call.Interval.EndedAt.IsZero():
-				call.Interval.StartedAt = call.Interval.EndedAt.Add(-duration)
+				if at := call.Interval.EndedAt.Add(-duration); validTimingTime(at) {
+					call.Interval.StartedAt = at.UTC()
+				} else {
+					valid = false
+				}
 			case !call.Interval.StartedAt.IsZero() && call.Interval.EndedAt.IsZero():
-				call.Interval.EndedAt = call.Interval.StartedAt.Add(duration)
+				if at := call.Interval.StartedAt.Add(duration); validTimingTime(at) {
+					call.Interval.EndedAt = at.UTC()
+				} else {
+					valid = false
+				}
 			}
 		}
-		if call.Interval.established() {
+		if call.Interval.Valid() {
 			if seenIntervals[call.Interval] {
 				continue
 			}
@@ -746,4 +914,20 @@ func (tool *codexRuntimeTool) collect(t *codexTiming, key codexItemKey, aliases 
 		inv.addCall(call)
 	}
 	return valid
+}
+
+// MCPBridgeCorrelation maps Codex's codex_bridge_mcp_call_id request metadata
+// to the opaque alias in an invocation report. The alias alone establishes
+// neither a clock mapping nor the identity of an unverified request.
+func MCPBridgeCorrelation(invocationID, bridgeID string) string {
+	if invocationID == "" || len(bridgeID) == 0 || len(bridgeID) > 256 {
+		return ""
+	}
+	for _, c := range bridgeID {
+		if c < 0x20 || c > 0x7e {
+			return ""
+		}
+	}
+	sum := sha256.Sum256([]byte("codex-mcp\x00" + invocationID + "\x00" + bridgeID))
+	return hex.EncodeToString(sum[:16])
 }

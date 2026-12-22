@@ -91,61 +91,60 @@ req.OnTiming = func(timing agent.InvocationTiming) {
 result, err := runner.Run(ctx, req)
 ```
 
-Observed intervals use half-open UTC boundaries `[StartedAt, EndedAt)`.
-An unset timestamp means the boundary is unknown. The runner leaves both
-session boundaries unset on every placement. A start call can confirm
-dispatch, and a wait can confirm exit after an unbounded observation
-delay. Neither supplies an execution timestamp. Wrapper failures can
-produce reports with unknown coverage. Use `Result.StartedAt` and
-`Result.Duration` for the broader runner lifecycle. The execution clock
-source and estimate limits are pending deployment confirmation and
-agreement with consumers. [Execution clock and deployment evidence](agent/testdata/execution-clock/README.md)
+Schema 1 uses half-open UTC intervals. Call `timing.ValidateSession()`
+before using `timing.Session` as elapsed time. A qualified sbx estimate
+has `bounded_estimate` quality and partial session coverage. It encloses
+launch to exit and can include up to the reported
+`max_duration_inflation_ms` of pre-launch and post-exit observation time.
+The limit is 100 ms and 1% of the minimum possible lifetime per
+invocation. Short runs and delayed observations can exceed the limit.
+Read rejected or unmatched readings in `SessionEvidence.Observed`.
+`Result.StartedAt` and `Result.Duration` describe the broader runner
+lifecycle. [Schema 1 examples and deployment checks](agent/testdata/execution-clock/README.md)
 
-Read `SessionCoverage`, `ModelCoverage` and `ToolCoverage` separately.
-`partial` call coverage means evidence exists and the full set of calls
-is unproven. `unknown` means usable evidence for the signal is absent.
-An execution duration with an unknown interval has no position on the
-session clock. Calls can overlap. Complete call coverage and measured
-zero both require authoritative accounting for the invocation's full set
-of calls. Treat the residual session time as unknown when call coverage
-is incomplete.
+In a disposable Linux sbx guest, the optional observer uses
+`/usr/bin/python3` (3.9 or newer). It confirms the same native
+executable through procfs, observes child status independently of
+app-server output, and uses the guest's real-time clock for the
+launch and exit brackets. Missing observer capabilities use the
+ordinary command. A launcher whose final executable cannot be confirmed
+leaves session timing unknown. Host and confined host launches can
+report call observations with unknown session timing.
 
-Call extraction supports 0.136.0 and 0.162.1 on the host, under
-confinement and in sbx. Rollout inference events can establish provider
-request intervals, including failure and cancellation. For tools the
-runner uses verified native runtime boundaries and command or MCP execution
-durations. Dynamic-tool item durations can include time waiting for the
-client. The MCP compatibility events bracket item lifetime, which can
-include approval. An approved MCP completion can supply an execution
-duration with an unknown interval. Skipped, refused and cancelled
-approvals supply no execution evidence. Correlation IDs and item
-timestamps alone supply no execution anchors. In 0.162.1, the command
-completion compatibility event carries the item timestamp. A matched
-unified-exec launch marker can anchor its duration.
+Read session, model and tool coverage separately. Partial call coverage
+means the call evidence exists and the full set is unproven. Unknown
+coverage means the signal lacks usable evidence. A tool execution duration
+without an interval has no position on the session clock. Complete call
+coverage and measured zero require authoritative accounting for the full
+set, including empty sets. Keep residual time unknown when either call
+signal is incomplete.
 
-Rollout tracing requires a host-backed, writable session directory
-in the turn's grants. In sbx the runner checks the guest's access to
-an invocation marker there before enabling tracing through the guest shell.
-If the shell is unavailable, the runner dispatches the ordinary command
-and can still collect app-server observations. The runner preserves any
-caller-supplied rollout destination and reads only its own private
-directory. A version probe runs in the execution placement before dispatch.
-Codex writes a private diagnostic bundle that can contain requests,
-responses and tool data. This adds disk and I/O costs proportional to the CLI's diagnostic
-output. The runner reads bounded timing metadata from the event log and
-referenced runtime records, preserves the app-server transcript format
-and removes the private directory before the callback, including on
-failure or cancellation. Without rollout storage, verified app-server
-durations can still survive an interrupted start when a matching
-`turn/started` notification identifies the active turn before the reply
-is lost. [Codex 0.136.0 rollout format](https://github.com/openai/codex/tree/rust-v0.136.0/codex-rs/rollout-trace) · [Codex 0.162.1 rollout format](https://github.com/openai/codex/tree/rust-v0.162.1/codex-rs/rollout-trace) · [Item completion schema](https://github.com/openai/codex/blob/rust-v0.162.1/codex-rs/app-server-protocol/schema/json/v2/ItemCompletedNotification.json)
+Codex 0.136.0 and 0.162.1 rollout events can establish intervals for model
+attempts, including failures and cancellations. The tool reducer uses
+native execution boundaries and verified execution durations. Dispatch,
+approval and item timestamps cannot anchor execution. An approved MCP
+completion can supply a duration alone. For managed MCP, compare
+`CallTiming.MCPCorrelation` to `agent.MCPBridgeCorrelation(timing.ID, bridgeID)`
+using the server's `codex_bridge_mcp_call_id` request metadata. Count a
+handler interval only after matching it uniquely and verifying its clock
+alignment. [Codex 0.136.0 rollout format](https://github.com/openai/codex/tree/rust-v0.136.0/codex-rs/rollout-trace) · [Codex 0.162.1 rollout format](https://github.com/openai/codex/tree/rust-v0.162.1/codex-rs/rollout-trace)
 
-On each local or fleet worker, run the configured executable with
-`--version` in the placement used by the turn. Enable the callback
-for a turn known to make model, native tool and MCP calls. Inspect the
-reported version, call boundaries and coverage. The fixtures exercise
-documented signals. The worker's report determines which supported
-signals reached that invocation.
+Rollout capture respects a caller-supplied `CODEX_ROLLOUT_TRACE_ROOT` and
+reads only its own invocation directory. For sbx this directory is
+private guest storage outside the granted mounts. It has no dependency
+on a writable session directory. For host and confined host placements,
+capture needs a writable session grant. Rollout adds CLI disk I/O and
+bounded local parsing. The observer sends only allowlisted timing
+metadata in authenticated frames, separate from the app-server
+transcript. It removes its directory after extraction. Hard removal
+discards guest storage and the runner retains observations already
+received. Without capture, supported app-server item durations can
+still supply partial evidence.
+
+Verify the installed executable, launch path and guest clock on each
+local and fleet worker. Run an opted-in turn that uses model requests
+and native and MCP tools. Inspect the reported timing, coverage and
+cleanup. Dagger fixtures exercise the contract with scripted agents.
 
 ### Price codex sessions
 

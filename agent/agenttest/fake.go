@@ -153,7 +153,7 @@ exec sleep 60
 // call but `exec`, `version` and `ls` also appends
 // its first two arguments to sbx-calls.txt beside the script, in the order
 // they ran.
-// A file named reject-exec-shell makes a guest command of /bin/sh fail.
+// reject-exec-shell and reject-exec-python simulate missing guest executables.
 //
 // `rm` and `policy` beside `policy rm` always succeed unless their marker
 // file is there: the fake does not check that a name passed to `rm` or a
@@ -166,6 +166,10 @@ func Sbx(t *testing.T, sessionVariable string) string {
 set -e
 here="$(dirname "$0")"
 guest_exec() {
+  if [ "$1" = /usr/bin/python3 ] && [ -f "$here/reject-exec-python" ]; then
+    echo "guest cannot execute /usr/bin/python3" >&2
+    exit 127
+  fi
   if [ "$1" = /bin/sh ] && [ -f "$here/reject-exec-shell" ]; then
     echo "guest cannot execute /bin/sh" >&2
     exit 127

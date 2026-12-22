@@ -26,10 +26,6 @@ type TimingInterval struct {
 	EndedAt   time.Time `json:"ended_at,omitzero"`
 }
 
-func (i TimingInterval) established() bool {
-	return !i.StartedAt.IsZero() && !i.EndedAt.IsZero() && !i.EndedAt.Before(i.StartedAt)
-}
-
 type TimingCoverageLevel string
 
 const (
@@ -41,14 +37,16 @@ const (
 type TimingReason string
 
 const (
-	TimingMissingBoundary    TimingReason = "missing_boundary"
-	TimingUnavailable        TimingReason = "source_unavailable"
-	TimingNoEvidence         TimingReason = "no_evidence"
-	TimingUnprovenCoverage   TimingReason = "coverage_unproven"
-	TimingUnsupportedVersion TimingReason = "unsupported_version"
-	TimingUnknownVersion     TimingReason = "unknown_version"
-	TimingIncompleteSource   TimingReason = "incomplete_source"
-	TimingCleanupFailed      TimingReason = "cleanup_failed"
+	TimingMissingBoundary     TimingReason = "missing_boundary"
+	TimingUnavailable         TimingReason = "source_unavailable"
+	TimingNoEvidence          TimingReason = "no_evidence"
+	TimingUnprovenCoverage    TimingReason = "coverage_unproven"
+	TimingUnsupportedVersion  TimingReason = "unsupported_version"
+	TimingUnknownVersion      TimingReason = "unknown_version"
+	TimingIncompleteSource    TimingReason = "incomplete_source"
+	TimingCleanupFailed       TimingReason = "cleanup_failed"
+	TimingClockUnverified     TimingReason = "clock_unverified"
+	TimingUncertaintyExceeded TimingReason = "uncertainty_exceeded"
 )
 
 type TimingCoverage struct {
@@ -77,31 +75,37 @@ const (
 // CallTiming describes one observed execution or attempt. A reported duration
 // can exist on its own. Only the interval supplies time on the session clock.
 type CallTiming struct {
-	ID                 string         `json:"id"`
-	Kind               TimingKind     `json:"kind"`
-	Interval           TimingInterval `json:"interval"`
-	ReportedDurationMS *int64         `json:"reported_duration_ms,omitempty"`
-	Outcome            TimingOutcome  `json:"outcome,omitempty"`
+	ID                 string          `json:"id"`
+	Kind               TimingKind      `json:"kind"`
+	Interval           TimingInterval  `json:"interval"`
+	ReportedDurationMS *int64          `json:"reported_duration_ms,omitempty"`
+	Outcome            TimingOutcome   `json:"outcome,omitempty"`
+	Source             string          `json:"source,omitempty"`
+	MCPCorrelation     string          `json:"mcp_correlation,omitempty"`
+	Observed           *TimingInterval `json:"observed,omitempty"`
 }
 
 // InvocationTiming reports evidence from one dispatched Codex invocation.
 type InvocationTiming struct {
-	ID              string          `json:"id"`
-	Backend         string          `json:"backend"`
-	Placement       TimingPlacement `json:"placement"`
-	Version         string          `json:"version,omitempty"`
-	Outcome         TimingOutcome   `json:"outcome"`
-	Session         TimingInterval  `json:"session"`
-	SessionCoverage TimingCoverage  `json:"session_coverage"`
-	ModelCoverage   TimingCoverage  `json:"model_coverage"`
-	ToolCoverage    TimingCoverage  `json:"tool_coverage"`
-	Calls           []CallTiming    `json:"calls,omitempty"`
+	SchemaVersion   int                   `json:"schema_version"`
+	SessionEvidence SessionTimingEvidence `json:"session_evidence"`
+	ID              string                `json:"id"`
+	Backend         string                `json:"backend"`
+	Placement       TimingPlacement       `json:"placement"`
+	Version         string                `json:"version,omitempty"`
+	Outcome         TimingOutcome         `json:"outcome"`
+	Session         TimingInterval        `json:"session"`
+	SessionCoverage TimingCoverage        `json:"session_coverage"`
+	ModelCoverage   TimingCoverage        `json:"model_coverage"`
+	ToolCoverage    TimingCoverage        `json:"tool_coverage"`
+	Calls           []CallTiming          `json:"calls,omitempty"`
 }
 
 type invocationTiming struct {
 	report     InvocationTiming
 	dispatched bool
 	storage    *timingStorage
+	guest      *sbxTiming
 	codex      *codexTiming
 }
 
@@ -109,7 +113,7 @@ func newInvocationTiming(backend string, profile Profile, turn *Turn) *invocatio
 	if backend != AgentCodex || profile.Sandbox == SandboxContainer {
 		return nil
 	}
-	report := InvocationTiming{ID: randomHex(16), Backend: backend, Placement: TimingHost}
+	report := InvocationTiming{SchemaVersion: TimingSchemaVersion, ID: randomHex(16), Backend: backend, Placement: TimingHost}
 	switch {
 	case profile.Sandbox == SandboxSbx:
 		report.Placement = TimingSbx
@@ -139,10 +143,13 @@ func (t *invocationTiming) prepare(ctx context.Context, paths sessionPaths, sbx 
 		t.report.Version = timingVersion(codexVersion, string(output))
 	}
 	t.codex = &codexTiming{}
-	if codexTimingVersion(t.report.Version) && !hasTimingEnv(env, "CODEX_ROLLOUT_TRACE_ROOT") {
-		t.storage = newTimingStorage(paths, sbx, t.report.ID)
+	if sbx != nil {
+		return nil
 	}
-	if t.storage == nil || sbx != nil {
+	if codexTimingVersion(t.report.Version) && !hasTimingEnv(env, "CODEX_ROLLOUT_TRACE_ROOT") {
+		t.storage = newTimingStorage(paths)
+	}
+	if t.storage == nil {
 		return nil
 	}
 	return []envVar{{"CODEX_ROLLOUT_TRACE_ROOT", t.storage.path}}
@@ -176,7 +183,16 @@ func (t *invocationTiming) finish(callback func(InvocationTiming), result *Resul
 		}
 	}
 
+	t.report.SessionEvidence.Quality = TimingQualityUnknown
 	t.report.SessionCoverage = TimingCoverage{Level: TimingUnknown, Reasons: []TimingReason{TimingMissingBoundary}}
+	if t.guest != nil {
+		if t.guest.notRun && t.guest.lastSession == 1 && !t.guest.conflict {
+			return
+		}
+		t.guest.collect(t)
+	} else {
+		t.report.SessionCoverage.Reasons = append(t.report.SessionCoverage.Reasons, TimingUnavailable)
+	}
 	model, tool := t.codex.collect(t)
 	if cleanupErr != nil {
 		model = append(model, TimingCleanupFailed)
@@ -197,7 +213,7 @@ func (t *invocationTiming) coverage(kind TimingKind, reasons []TimingReason) Tim
 	for _, call := range t.report.Calls {
 		if (call.Kind == TimingModel) == (kind == TimingModel) {
 			coverage.Level = TimingPartial
-			if !call.Interval.established() {
+			if !call.Interval.Valid() {
 				reasons = append(reasons, TimingMissingBoundary)
 				break
 			}
@@ -217,12 +233,23 @@ func (t *invocationTiming) coverage(kind TimingKind, reasons []TimingReason) Tim
 }
 
 func (t *invocationTiming) addCall(call CallTiming) {
+	for _, edge := range []*time.Time{&call.Interval.StartedAt, &call.Interval.EndedAt} {
+		if !validTimingTime(*edge) {
+			*edge = time.Time{}
+		}
+	}
+	if !call.Interval.StartedAt.IsZero() && !call.Interval.EndedAt.IsZero() &&
+		(!call.Interval.Valid() || t.guest != nil && t.guest.reason == TimingClockUnverified) {
+		observed := call.Interval
+		call.Observed = &observed
+		call.Interval = TimingInterval{}
+	}
 	call.ID = randomHex(16)
 	t.report.Calls = append(t.report.Calls, call)
 }
 
 func milliseconds(value int64) time.Time {
-	if value <= 0 || value > 253402300799999 {
+	if value <= 0 || value > (1<<63-1)/int64(time.Millisecond) {
 		return time.Time{}
 	}
 	return time.UnixMilli(value).UTC()
@@ -235,29 +262,9 @@ func durationMS(value *int64) *int64 {
 	return value
 }
 
-func resolvedTimingDir(paths sessionPaths, sbx *sandbox) string {
-	dir, err := filepath.EvalSymlinks(paths.dir)
-	if err != nil || !writable(paths.turn.Mounts, dir) {
-		return ""
-	}
-	if sbx == nil {
-		return dir
-	}
-	var best Bind
-	for _, bind := range paths.turn.Binds {
-		if len(bind.Destination) > len(best.Destination) && inside(bind.Destination, dir) {
-			best = bind
-		}
-	}
-	if best.Source == best.Destination && best.Access == ReadWrite {
-		return dir
-	}
-	return ""
-}
-
-func newTimingStorage(paths sessionPaths, sbx *sandbox, id string) *timingStorage {
-	parent := resolvedTimingDir(paths, sbx)
-	if parent == "" {
+func newTimingStorage(paths sessionPaths) *timingStorage {
+	parent, err := filepath.EvalSymlinks(paths.dir)
+	if err != nil || !writable(paths.turn.Mounts, parent) {
 		return nil
 	}
 	parentRoot, err := os.OpenRoot(parent)
@@ -275,12 +282,5 @@ func newTimingStorage(paths sessionPaths, sbx *sandbox, id string) *timingStorag
 		_ = parentRoot.Close()
 		return nil
 	}
-	storage := &timingStorage{path: path, dir: dir, parent: parentRoot}
-	if sbx != nil {
-		if err := os.WriteFile(filepath.Join(path, "marker"), []byte(id+"\n"), 0o600); err != nil {
-			_ = storage.close()
-			return nil
-		}
-	}
-	return storage
+	return &timingStorage{path: path, dir: dir, parent: parentRoot}
 }

@@ -429,9 +429,8 @@ func (r *Runner) runTurn(ctx context.Context, req Request, kind turnKind) (resul
 	if r.timing != nil {
 		sbx, _ := box.(*sandbox)
 		extra = append(extra, r.timing.prepare(ctx, paths, sbx, bin, environmentWith(env, extra))...)
-		if sbx != nil && r.timing.storage != nil {
-			sbx.rollout = r.timing.storage
-			sbx.rolloutID = r.timing.report.ID
+		if sbx != nil {
+			sbx.timing = r.timing
 		}
 	}
 	for _, v := range extra {
@@ -552,6 +551,10 @@ func (r *Runner) runTurn(ctx context.Context, req Request, kind turnKind) (resul
 
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
+	if r.timing != nil && r.timing.guest != nil {
+		r.timing.guest.stderr = &stderr
+		cmd.Stderr = r.timing.guest
+	}
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return nil, err
@@ -599,7 +602,13 @@ func (r *Runner) runTurn(ctx context.Context, req Request, kind turnKind) (resul
 	var limit *RateLimit
 	var scanErr error
 	if hasStdin {
-		if stdin != "" {
+		if r.timing != nil && r.timing.guest != nil {
+			scanErr = r.timing.guest.authenticate(stdinPipe)
+			if scanErr != nil {
+				_ = stdinPipe.Close()
+			}
+		}
+		if scanErr == nil && stdin != "" {
 			_, scanErr = io.WriteString(stdinPipe, stdin)
 		}
 		if scanErr == nil {
@@ -612,6 +621,9 @@ func (r *Runner) runTurn(ctx context.Context, req Request, kind turnKind) (resul
 		final, limit, scanErr = be.impl.consume(r, stdout, transcript, cost, usage)
 	}
 	waitErr := cmd.Wait()
+	if r.timing != nil && r.timing.guest != nil {
+		r.timing.guest.flush()
+	}
 	res.Duration = time.Since(started)
 	if cs := kind.completion; cs != nil {
 		cs.turn = time.Since(cs.turnBegan)
