@@ -24,6 +24,9 @@ work/                          opaque work keys and caller tags
 
 ## Building and testing
 
+Use the released Dagger v1.0.0 CLI and engine. Confirm the CLI with
+`dagger version` and the engine with `dagger -m core api call version`.
+
 Tests never run on the host: test processes can leak onto the machine they run
 on, so every test run happens inside Dagger. `gofmt`, `go build` and `go vet`
 are fine on the host.
@@ -35,7 +38,7 @@ started from the test runtime `dagger check` uses: `test-runtime` of the
 a test needs is added there.
 
 ```sh
-dagger call test-runtime \
+dagger api call test-runtime \
     with-directory --path /src --source . --exclude .git \
     with-workdir --path /src \
     with-exec --args=go,test,-count=1,-run,'TestA|TestB',-v,./agent \
@@ -74,7 +77,7 @@ dagger check
   runs them on Debian's kernel under QEMU, inside Dagger, with no privileges:
 
   ```sh
-  dagger core container from --address golang:1.26-trixie \
+  dagger -m core api call container from --address golang:1.26-trixie \
     with-directory --path /src --source . --exclude .git \
     with-exec --args=sh,/src/agent/testdata/landlock-vm/run.sh \
     combined-output

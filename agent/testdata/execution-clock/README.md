@@ -230,7 +230,7 @@ no measurement in this example.
    run inside the same test runtime.
 
    ```sh
-   dagger call test-runtime \
+   dagger api call test-runtime \
      with-directory --path /src --source . --exclude .git \
      with-workdir --path /src \
      with-exec --args=go,test,-count=1,-run,'^TestTiming',-v,./agent \

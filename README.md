@@ -243,11 +243,12 @@ true, with the counts claude reported.
 
 ### Run a Dagger agent
 
-Use Dagger v1.0.0-beta.31 with its matching engine. Configure the provider with
-`dagger agent` and `/setup`. Dagger owns credentials, including subscription
-login and refresh. Set `Profile.Model` to choose a model for the turn, or leave
-it empty to use Dagger's default. `Runner.DaggerBin` overrides the `dagger`
-executable.
+Use the released Dagger v1.0.0 CLI and engine. Confirm the CLI with
+`dagger version` and the engine with `dagger -m core api call version`.
+Configure the provider with `dagger agent` and `/setup`. Dagger owns credentials,
+including subscription login and refresh. Set `Profile.Model` to choose a model
+for the turn, or leave it empty to use Dagger's default. `Runner.DaggerBin`
+overrides the `dagger` executable.
 
 ```go
 profile := agent.Profile{
@@ -256,7 +257,7 @@ profile := agent.Profile{
     DaggerRole: &agent.DaggerRole{
         Repository: "https://github.com/vito/agents",
         Commit:     "f40d418d5c7eb6d7c085d7ec9f68a9e50aebcd57",
-        Expertise:  "dag://editor/agent",
+        Expertise:  "dag://#Editor.agent",
     },
 }
 req := agent.Request{
@@ -285,8 +286,10 @@ conflicts with the checkout fails the turn. The runner does not export commits
 or copy changes back on model failure, timeout, or cancellation before
 write-back.
 
-`DaggerRole` selects one expertise artifact from a trusted, pinned Git
-workspace. Omit it for a connection check without custom expertise.
+`DaggerRole` selects one expertise artifact from a trusted Git workspace at a
+full commit SHA. At that commit, use the role's link from
+`dagger list -a --type=Expertise --format=link`. Omit `DaggerRole` for a turn
+without custom expertise.
 `ToolsAll` authorizes the selected role's tools. Review the role and its
 module dependencies before granting it: the role can have network or module
 installation tools and can use credentials configured for those tools in
@@ -321,13 +324,25 @@ tools. Do not supply `ValidOutcomes` or `DaggerRole` for this turn.
   from that engine. Keep project checkouts, VCS credentials, and unrelated
   services outside the engine and its network.
 
-The config must set `[host_policy] version = 1` and give the empty directory
-as the only `[host_policy.files] read` path. It may allow the `llmconfig`
-secret provider for Dagger-managed authentication, but must not allow registry
-or Git credentials. The caller must keep the config and workspace under its
-control. A policy with no host socket access cannot use Dagger's local model
-tunnel. This mode does not enforce an exact list of built-in tools or isolate
-the engine's network.
+Set the following in the Dagger user config, with the absolute path to the
+caller's empty directory.
+
+```toml
+[host_policy]
+version = 1
+
+[host_policy.files]
+read = ["/absolute/path/to/empty-workspace"]
+
+[host_policy.secrets]
+providers = ["llmconfig"]
+```
+
+Allow `llmconfig` if the model needs Dagger-managed authentication. Keep
+registry and Git credentials disabled. Keep the config and workspace under
+the caller's control. A policy with no host socket access cannot use Dagger's
+local model tunnel. This mode does not enforce an exact list of built-in tools
+or isolate the engine's network.
 
 ### Run a restricted agent
 

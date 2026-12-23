@@ -13,9 +13,9 @@ the turn when the cost reaches `Request.CostCapUSD`. With a nonempty table,
 empty and use Dagger's provider configuration or set `Profile.Model` for the
 turn. A standalone turn can compose trusted expertise from a pinned Git
 workspace and apply a successful file changeset to its granted view. Use
-stock Dagger v1.0.0-beta.31. A brokered Dagger turn uses an empty workspace, a
-restricted Dagger host policy, and one authenticated MCP endpoint from
-`Profile.MCP`. It grants Dagger's built-ins; it is not an exact-tool enforcer.
+the released Dagger v1.0.0 CLI and engine. A brokered Dagger turn uses an empty
+workspace, a restricted Dagger host policy, and one authenticated MCP endpoint
+from `Profile.MCP`. It grants Dagger's built-ins; it is not an exact-tool enforcer.
 
 `Request.CallerMCP`, a `*CallerMCPServer{Name, URL, BearerToken}`, gives a
 `Runner.RunRestricted` turn one MCP server the caller already serves over

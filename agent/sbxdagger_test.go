@@ -96,7 +96,7 @@ echo '{"type":"result","subtype":"success","result":"ok"}'
 	if err != nil {
 		t.Fatal(err)
 	}
-	role := Profile{Name: "builder", Timeout: time.Minute, Sandbox: SandboxSbx, Dagger: &Dagger{Engine: "unix://" + sock, Version: "v0.20.5"}}
+	role := Profile{Name: "builder", Timeout: time.Minute, Sandbox: SandboxSbx, Dagger: &Dagger{Engine: "unix://" + sock, Version: "v1.0.0"}}
 	type run struct {
 		res *Result
 		err error
@@ -142,7 +142,7 @@ echo '{"type":"result","subtype":"success","result":"ok"}'
 	// The CLI was installed by the install script at the profile's release.
 	setup := strings.Join(lines(t, filepath.Join(filepath.Dir(r.SbxBin), "sbx-setup.txt")), " ")
 	name := lines(t, filepath.Join(filepath.Dir(r.SbxBin), "sbx-create.txt"))[3]
-	want := "exec " + name + " sudo env BIN_DIR=/usr/local/bin DAGGER_VERSION=0.20.5 sh -c curl -fsSL " + DaggerInstallScript + " | sh"
+	want := "exec " + name + " sudo env BIN_DIR=/usr/local/bin DAGGER_VERSION=1.0.0 sh -c curl -fsSL " + DaggerInstallScript + " | sh"
 	if setup != want {
 		t.Errorf("setup commands:\n%s\nwant\n%s", setup, want)
 	}
@@ -192,8 +192,10 @@ echo '{"type":"result","subtype":"success","result":"ok"}'`))
 	if err != nil || res.IsError {
 		t.Fatalf("run: %+v, %v", res, err)
 	}
-	if _, err := os.Stat(filepath.Join(filepath.Dir(r.SbxBin), "sbx-setup.txt")); err == nil {
-		t.Error("a setup command ran in a sandbox without Dagger")
+	for _, file := range []string{"sbx-dagger-probe.txt", "sbx-setup.txt"} {
+		if _, err := os.Stat(filepath.Join(filepath.Dir(r.SbxBin), file)); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("%s should be absent for a sandbox without Dagger: %v", file, err)
+		}
 	}
 	for _, kv := range lines(t, filepath.Join(res.SessionDir, "agent-env.txt")) {
 		if strings.HasPrefix(kv, EnvDaggerEngine+"=") {
@@ -245,27 +247,28 @@ func TestSandboxDaggerInstallFailure(t *testing.T) {
 // another release or whose probe answers something else is, at the
 // profile's release. Either way the session gets the engine and its rule.
 func TestSandboxDaggerTemplateRelease(t *testing.T) {
+	// Output from the released Linux ARM64 CLI, with no engine override.
+	const releaseOutput = `version:     v1.0.0
+commit:      fdc58037
+dirty:       no
+platform:    linux/arm64/v8
+runner-host: image://registry.dagger.io/engine:v1.0.0
+`
 	for _, c := range []struct {
-		name, template, want string
-		install              bool
+		name, output, want string
+		install            bool
 	}{
-		{"same release", "v0.20.5", "0.20.5", false},
-		{"same release without v", "0.20.5", "v0.20.5", false},
-		{"no CLI", "", "0.20.5", true},
-		{"another release", "v0.19.0", "0.20.5", true},
-		{"unreadable answer", "", "0.20.5", true},
+		{"same release", releaseOutput, "v1.0.0", false},
+		{"requested without v", releaseOutput, "1.0.0", false},
+		{"no CLI", "", "v1.0.0", true},
+		{"prerelease", "version:     v1.0.0-beta.33\n", "v1.0.0", true},
+		{"unreadable answer", "unknown version\n", "1.0.0", true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			r := &Runner{SbxBin: fakeSbx(t), Logger: slog.Default()}
 			here := filepath.Dir(r.SbxBin)
-			switch {
-			case c.name == "unreadable answer":
-				// The CLI runs but does not print a release.
-				if err := os.WriteFile(filepath.Join(here, "dagger-version"), nil, 0o644); err != nil {
-					t.Fatal(err)
-				}
-			case c.template != "":
-				if err := os.WriteFile(filepath.Join(here, "dagger-version"), []byte(c.template), 0o644); err != nil {
+			if c.output != "" {
+				if err := os.WriteFile(filepath.Join(here, "dagger-version-output"), []byte(c.output), 0o644); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -281,7 +284,7 @@ func TestSandboxDaggerTemplateRelease(t *testing.T) {
 			if !c.install && setup != "" {
 				t.Errorf("installed over the template's release: %s", setup)
 			}
-			if c.install && !strings.Contains(setup, " DAGGER_VERSION=0.20.5 ") {
+			if c.install && !strings.Contains(setup, " DAGGER_VERSION=1.0.0 ") {
 				t.Errorf("not installed at the profile's release: %q", setup)
 			}
 			if got := readLines(filepath.Join(here, "sbx-policy.txt")); !slices.Equal(got, []string{"policy allow network --sandbox box localhost:1234"}) {
@@ -323,10 +326,10 @@ func TestSandboxDaggerEngineRule(t *testing.T) {
 // and is given nothing else of the container engine: no DOCKER_HOST and no
 // path of the engine's own executable.
 func TestSandboxDaggerContainerEngineRule(t *testing.T) {
-	engine := "docker-container://dagger-engine-v0.20.5"
+	engine := "docker-container://dagger-engine-v1.0.0"
 	docker := fakeContainerEngine(t)
 	r := &Runner{SbxBin: fakeSbx(t), DockerBin: docker, Logger: slog.Default()}
-	s := &sandbox{container: container{r: r, name: "box", turn: &Turn{DaggerEngine: engine}, req: Request{Profile: Profile{Dagger: &Dagger{Engine: engine, Version: "0.20.5"}}}}}
+	s := &sandbox{container: container{r: r, name: "box", turn: &Turn{DaggerEngine: engine}, req: Request{Profile: Profile{Dagger: &Dagger{Engine: engine, Version: "v1.0.0"}}}}}
 	if err := s.startDagger(context.Background()); err != nil {
 		t.Fatal(err)
 	}
