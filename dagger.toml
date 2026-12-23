@@ -16,7 +16,7 @@ source = "github.com/dagger/dang-sdk"
 module = "dagger-dang-sdk"
 
 [modules.agentcore-dev]
-entrypoint = true
+main = true
 source = ".dagger/modules/agentcore-dev"
 
 [sdks.dang.scopes.".dagger/modules/agentcore-dev"]
