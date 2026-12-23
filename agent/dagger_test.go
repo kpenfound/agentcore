@@ -61,6 +61,7 @@ func TestDaggerRunsSelectedRoleAndAppliesChanges(t *testing.T) {
 
 func TestDaggerAppliesChangesToPlainDirectoryView(t *testing.T) {
 	req := daggerTestRequest(t)
+	req.Profile.DaggerRole.Expertise = "dag://editor/agent"
 	dir := t.TempDir()
 	req.Workspace = vcs.Directory(dir)
 	req.Grants.Mounts[0].Path = dir
@@ -250,15 +251,22 @@ func daggerTestRequest(t *testing.T) Request {
 		Name: "dagger-task", SessionDir: t.TempDir(), Workspace: vcs.Directory(dir),
 		Prompt: "do the task", SystemPrompt: "local instructions",
 		Profile: Profile{Agent: AgentDagger, Model: "test-model", Timeout: 15 * time.Second,
-			DaggerRole: &DaggerRole{Repository: "https://example.invalid/roles", Commit: strings.Repeat("c", 40), Expertise: "dag://editor/agent"}},
+			DaggerRole: &DaggerRole{Repository: "https://example.invalid/roles", Commit: strings.Repeat("c", 40), Expertise: "dag://#Editor.agent"}},
 		Grants: &Grants{Tools: []string{ToolsAll}, Mounts: []Mount{{Path: dir, Access: ReadWrite}}},
 	}
 }
 
 func daggerTestRunner(t *testing.T, req Request, state, patch string, waiting chan struct{}) *Runner {
 	t.Helper()
+	// Stand in for the release's session CLI and loopback GraphQL /query endpoint.
+	// The engine and model are replaced so this suite stays offline.
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if user, _, ok := r.BasicAuth(); !ok || user != "test-handshake-token" {
+		if r.Method != http.MethodPost || r.URL.Path != "/query" {
+			t.Errorf("unexpected Dagger session request: %s %s", r.Method, r.URL.Path)
+			http.NotFound(w, r)
+			return
+		}
+		if user, password, ok := r.BasicAuth(); !ok || user != "test-handshake-token" || password != "" {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
@@ -284,7 +292,11 @@ func daggerTestRunner(t *testing.T, req Request, state, patch string, waiting ch
 			}
 			data = fmt.Sprintf(`{"git":{"ref":{"id":"role-ref","commitSHA":%q}}}`, req.Profile.DaggerRole.Commit)
 		case strings.Contains(q, "asExpertise"):
-			if v["id"] != "role-ref" || v["module"] != "editor" || v["role"] != req.Profile.DaggerRole.Expertise {
+			wantInclude := "dag://#Editor.agent"
+			if req.Profile.DaggerRole.Expertise == "dag://editor/agent" {
+				wantInclude = "editor"
+			}
+			if v["id"] != "role-ref" || v["include"] != wantInclude || v["role"] != req.Profile.DaggerRole.Expertise {
 				t.Errorf("role selection: %v", v)
 			}
 			data = `{"node":{"asWorkspace":{"artifacts":{"filterUri":{"asExpertise":[{"id":"expertise"}]}}}}}`

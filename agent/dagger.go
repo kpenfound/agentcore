@@ -21,7 +21,7 @@ import (
 
 // DaggerRole selects one Expertise artifact from a trusted Git workspace.
 // Repository is an HTTPS Git URL, Commit is its full Git object ID, and
-// Expertise is a DAG link such as dag://reviewer/agent.
+// Expertise is a DAG link such as dag://#Reviewer.agent.
 type DaggerRole struct {
 	Repository string
 	Commit     string
@@ -31,6 +31,7 @@ type DaggerRole struct {
 const daggerOutcome = ".agentcore-outcome.json"
 
 var daggerCommit = regexp.MustCompile(`^[0-9a-fA-F]{40}$`)
+var daggerRoleFragment = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)+$`)
 
 func validateDaggerProfile(p Profile) error {
 	if p.Sandbox != "" || p.Confine || p.SandboxImage != "" || p.SandboxCPUs != 0 || p.SandboxMemory != "" || len(p.SandboxDomains) != 0 || p.ContainerUseEnvironment != "" || p.Dagger != nil {
@@ -47,14 +48,20 @@ func validateDaggerProfile(p Profile) error {
 		if err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || !daggerCommit.MatchString(role.Commit) {
 			return fmt.Errorf("DaggerRole requires an HTTPS Git repository and a full commit ID")
 		}
-		if _, err := daggerRoleModule(role.Expertise); err != nil {
+		if _, err := daggerRoleInclude(role.Expertise); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func daggerRoleModule(link string) (string, error) {
+func daggerRoleInclude(link string) (string, error) {
+	if fragment, ok := strings.CutPrefix(link, "dag://#"); ok {
+		fieldPath, _, _ := strings.Cut(fragment, "&")
+		if daggerRoleFragment.MatchString(fieldPath) {
+			return link, nil
+		}
+	}
 	u, err := url.Parse(link)
 	if err == nil && u.Scheme == "dag" && u.Host != "" && u.Path != "" && u.User == nil {
 		return u.Host, nil
@@ -289,7 +296,7 @@ func (s daggerSession) expertise(ctx context.Context, role *DaggerRole) ([]strin
 	if role == nil {
 		return []string{}, nil
 	}
-	module, err := daggerRoleModule(role.Expertise)
+	include, err := daggerRoleInclude(role.Expertise)
 	if err != nil {
 		return nil, err
 	}
@@ -314,7 +321,7 @@ func (s daggerSession) expertise(ctx context.Context, role *DaggerRole) ([]strin
 			}
 		}
 	}
-	if err := s.query(ctx, `query($id:ID!,$module:String!,$role:String!){node(id:$id){... on GitRef{asWorkspace{artifacts(include:[$module]){filterUri(uri:$role){asExpertise{id}}}}}}}`, map[string]any{"id": ref.ID, "module": module, "role": role.Expertise}, &data); err != nil {
+	if err := s.query(ctx, `query($id:ID!,$include:String!,$role:String!){node(id:$id){... on GitRef{asWorkspace{artifacts(include:[$include]){filterUri(uri:$role){asExpertise{id}}}}}}}`, map[string]any{"id": ref.ID, "include": include, "role": role.Expertise}, &data); err != nil {
 		return nil, fmt.Errorf("load Dagger expertise %q: %w", role.Expertise, err)
 	}
 	entries := data.Node.AsWorkspace.Artifacts.FilterURI.AsExpertise
