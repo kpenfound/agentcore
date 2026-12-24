@@ -1,7 +1,7 @@
 # agentcore — notes for coding agents
 
 agentcore (`github.com/kpenfound/agentcore`) is a Go module that runs headless
-coding-agent sessions (claude, codex, opencode, pi) and supplies what a factory
+coding-agent sessions (claude, codex, opencode, pi, agy) and supplies what a factory
 built on them needs: the execution boundary, an MCP host, a review pipeline,
 workspaces and operational primitives. It holds no tracker, configuration file
 or scheduling policy: callers supply those.
@@ -25,7 +25,7 @@ or scheduling policy: callers supply those.
   Dagger. `gofmt`, `go build` and `go vet` are fine on the host; `go vet ./...`
   type-checks test files without running them. `CONTRIBUTING.md` has the
   one-package recipe.
-- Tests must never call the real `claude`, `codex`, `opencode`, `pi`, `docker`
+- Tests must never call the real `claude`, `codex`, `opencode`, `pi`, `agy`, `docker`
   or `sbx`. `agent/agenttest` fakes them with shell scripts or the test binary
   itself, and `agent/agentbin.Resolve`, which every session goes through,
   refuses any other executable from a test binary (`testing.Testing()`), so a

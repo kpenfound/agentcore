@@ -50,7 +50,8 @@ type Request struct {
 	// credentials. Each must be inside a directory the box mounts. On the
 	// host the caller sets PATH in Env itself.
 	VCSContainerPath []string
-	// SystemPrompt is appended to claude's default system prompt.
+	// SystemPrompt supplies additional session instructions. Antigravity
+	// receives them at the start of the single user prompt.
 	SystemPrompt string
 	// Prompt is the task given to the session.
 	Prompt string
@@ -238,6 +239,11 @@ type Runner struct {
 	PiBin string
 	// DaggerBin overrides the Dagger CLI for AgentDagger sessions.
 	DaggerBin string
+	// AgyBin overrides the agy executable inside the AgentAgy sandbox.
+	AgyBin string
+	// AgyKit is the sbx workload kit reference for AgentAgy. The kit supplies
+	// agy and the managed OAuth binding for an Antigravity Google account.
+	AgyKit string
 	// DockerBin is the container engine a container session is run with,
 	// and the one a SandboxSbx session's docker-container Dagger engine is
 	// reached through (Dagger.Engine). Default ContainerEngine.

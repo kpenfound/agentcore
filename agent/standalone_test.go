@@ -17,7 +17,7 @@ import (
 
 func TestHostMCPTokenStaysInEnvironment(t *testing.T) {
 	for _, backend := range Agents {
-		if backend == AgentDagger {
+		if backend == AgentDagger || backend == AgentAgy {
 			continue
 		}
 		t.Run(backend, func(t *testing.T) {

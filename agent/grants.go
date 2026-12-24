@@ -289,6 +289,11 @@ func verifyCommonFor(req Request, restricted bool) (*Turn, error) {
 		return nil, ErrNoGrants
 	}
 	p := req.Profile
+	if p.Agent == AgentAgy {
+		if err := verifyAgyRequest(req); err != nil {
+			return nil, err
+		}
+	}
 	if p.VCSAccess && !g.VCS {
 		return nil, fmt.Errorf("%w: profile asks for VCS access", ErrNotGranted)
 	}
@@ -701,6 +706,11 @@ func (r *Runner) Verify(req Request) (*Turn, error) {
 func (r *Runner) verify(req Request, restricted bool) (*Turn, error) {
 	if req.Profile.Agent == AgentDagger {
 		return r.verifyDaggerTurn(req, restricted)
+	}
+	if req.Profile.Agent == AgentAgy {
+		if _, err := sbxWorkload(AgentAgy, r.AgyKit); err != nil {
+			return nil, err
+		}
 	}
 	if restricted {
 		b := HostBoundary{StripPrefix: r.EnvironmentPrefix, Confiner: r.Confiner, SystemPaths: r.SystemPaths, SessionsDir: r.SessionsDir}

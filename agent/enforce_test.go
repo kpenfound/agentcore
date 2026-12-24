@@ -55,6 +55,8 @@ func TestAHostSessionEnforcesThePolicyItReports(t *testing.T) {
 		t.Run(kind, func(t *testing.T) {
 			l := newConfinedLayout(t)
 			t.Setenv("PATH", l.tools+string(os.PathListSeparator)+os.Getenv("PATH"))
+			agy := filepath.Join(l.tools, AgentAgy)
+			writeExecutable(t, agy, "exit 99\n")
 			secret := filepath.Join(l.outside, "secret.txt")
 			pinned := filepath.Join(l.work, "readme.txt")
 			for _, p := range []string{secret, pinned} {
@@ -108,6 +110,8 @@ func TestAHostSessionEnforcesThePolicyItReports(t *testing.T) {
 				"runs git by its path":              {p.Runs(filepath.Join(l.tools, "git")), false},
 				"reads git":                         {p.Reads(filepath.Join(l.tools, "git")), false},
 				"runs its agent":                    {p.Runs(real), true},
+				"reads Antigravity on PATH":         {p.Reads(agy), false},
+				"runs Antigravity on PATH":          {p.Runs(agy), false},
 				"has a granted tool":                {p.Allows("Read"), true},
 				"has an ungranted tool":             {p.Allows("Bash"), false},
 				"has a granted server's tool":       {p.Allows("mcp__tools__done"), true},

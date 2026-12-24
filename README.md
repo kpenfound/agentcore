@@ -225,6 +225,7 @@ Nothing estimates a missing count. Each backend maps its own figures:
 | codex    | each `thread/tokenUsage/updated` for this turn, its `last` breakdown summed | `Input` is `inputTokens` minus `cachedInputTokens`, `CacheRead` is `cachedInputTokens`, `Output` is `outputTokens` (which holds `reasoningOutputTokens`), `CacheWrite` is 0 |
 | opencode | each `step_finish`'s `part.tokens`, summed                   | `input`, `cache.read` and `cache.write` as reported (opencode reports `input` without cached tokens), `Output` is `output` plus `reasoning` |
 | pi       | each assistant `message_end`'s `usage`, summed               | `input`, `cacheRead`, `cacheWrite` and `output` as reported (pi's `output` holds reasoning) |
+| agy      | the terminal `result.usage`, or completed step usage when there is no terminal usage | `Input` is `input_tokens` minus `cache_read_tokens`, `CacheRead` is `cache_read_tokens`, `Output` is `output_tokens` (which includes `thinking_tokens`), `CacheWrite` is 0 |
 
 Codex counts cache writes inside `inputTokens`, so they stay in `Input`. A
 codex update that restates a total the turn already counted, or that names
@@ -240,6 +241,71 @@ ends with `error_max_budget_usd`, because the runner passes
 `--max-budget-usd` when `CostCapUSD` is set, and its counts leave out the
 response that crossed the cap. A turn under either limit has `UsageKnown`
 true, with the counts claude reported.
+
+### Run Antigravity Neon in a Docker Sandbox
+
+Use a local Docker Sandboxes installation that accepts workload kits. Select a
+kit that installs `agy` on the sandbox user's `PATH` and declares the
+`antigravity` managed OAuth binding for a personal Google account. The
+community kit shows how to package the workload and declare the binding.
+[Community Antigravity kit](https://github.com/shelajev/agy-sbx-kit) ·
+[OAuth declaration](https://github.com/shelajev/agy-sbx-kit/blob/main/agy.yaml)
+
+Run the kit once from an operator terminal. Use the same kit reference for the
+browser sign-in and for `Runner.AgyKit`. For the community kit, the Git source
+is one way to provision it.
+
+```sh
+sbx run --name agy-login 'git+https://github.com/shelajev/agy-sbx-kit.git' .
+```
+
+Approve the kit's `antigravity` binding, open the URL printed by `agy` in your
+browser, and sign in with a Google account eligible for Gemini Neon. Paste
+the callback URL or code into the operator terminal when prompted. Docker
+Sandboxes keeps the real access and refresh tokens in its host credential
+proxy and supplies placeholder values to fresh sandboxes using that binding.
+The request needs no login file mount or credential environment variable.
+[Docker manages credential injection](https://docs.docker.com/sandboxes/credentials/injection/).
+
+Set the Neon selector in the profile. Give the request `agent.ToolsAll` and
+the usual sbx workspace and session directory grants.
+
+```go
+runner := agent.Runner{
+	AgyKit: "git+https://github.com/shelajev/agy-sbx-kit.git",
+}
+request.Profile = agent.Profile{
+	Agent:   agent.AgentAgy,
+	Sandbox: agent.SandboxSbx,
+	Model:   "gemini-4-neon-high",
+}
+result, err := runner.Run(ctx, request)
+```
+
+For a prepared session, call
+`agent.NewSbx(runner, agent.AgentAgy, "").Prepare(ctx, grants)` and use its
+`Run` method. Both paths pass the kit as the first positional argument to
+`sbx create`. `SandboxImage` on a direct profile and the template argument
+to `NewSbx` set `--template` independently. Each invocation runs a single
+headless prompt in a fresh sandbox. The request's `SystemPrompt`, if present,
+comes first in that prompt.
+
+The community kit permits tool execution and workspace edits without its own
+approval prompts. Docker Sandboxes enforces the host workspace boundary.
+Antigravity requires `ToolsAll` and rejects narrowed tool grants, profile
+tool lists, caller-supplied MCP and skills, and `RunRestricted`. By default
+the CLI uses the permissions configured in the selected kit.
+
+A rejected model selector or failed authentication appears as a failed
+`Result`. Read `ResultText`, `stderr.log` when present, and the NDJSON
+transcript in the session directory. Agentcore passes the model once and
+leaves sign-in to the operator. The fake tests follow the documented
+Antigravity CLI v1.5.30 headless protocol and the `gemini-4-neon-high`
+selector. Live verification of the kit, OAuth reuse across fresh sandboxes,
+and Neon entitlement on the intended account is pending.
+[Headless CLI](https://antigravity.google/docs/cli/headless/) ·
+[CLI changelog](https://antigravity.google/docs/cli/changelog/) ·
+[Model eligibility](https://antigravity.google/docs/models/)
 
 ### Run a Dagger agent
 
@@ -709,8 +775,8 @@ other list derives from or is held to them. The checklist:
    `TestEveryBackendDeclaresWritableToolsForEveryPlacement` pins them.
 5. **Completeness.** `procs.AgentExecutables` names the executable
    (`TestBackendsMatchProcsExecutables` holds the two together); a
-   caller's doctor carries the toolchain check; `SbxTemplates` has a template or the sandbox is
-   refused for it; `profile.go`'s per-agent facts (PiPackages,
+   caller's doctor carries the toolchain check; `sbxWorkload` determines which
+   agents can run in a Docker Sandbox; `profile.go`'s per-agent facts (PiPackages,
    SbxTemplates) say what applies; and the repository's review and role
    documentation names the agent where it lists the ones there are.
 
@@ -795,6 +861,7 @@ builder: grant cannot be enforced: agent "opencode" cannot hold a writable turn 
 | `opencode` | yes | yes | no | no | yes | yes |
 | `codex` | yes | yes | no | no | yes | yes |
 | `pi` | no | no | no | no | no | no |
+| `agy` | no | no | no | no | no | no |
 
 - Claude is started with `--tools`.
 - Opencode tools carry opencode's own permission names: `bash`,
@@ -1003,8 +1070,7 @@ and the container gets its grants and nothing else:
   session (below) sets one over each VCS executable its image holds.
 
 `SandboxBoundary` (`sandbox = "sbx"`, a Docker Sandbox the `sbx` CLI
-creates for the profile's agent, from `SbxTemplates[agent]` unless
-`SandboxImage` names a template) binds what `ContainerBoundary` binds, each bind a
+creates for the selected agent workload) binds what `ContainerBoundary` binds, each bind a
 workspace of `sbx create` at its destination (`:ro` for `ReadOnly`). `/`
 is refused, and so is a destination holding a colon, which sbx would read
 as the access; the source is never passed to sbx, and commas and quotes
@@ -1126,11 +1192,11 @@ result, err := session.Run(ctx, request)
   under the temporary directory, which the engine must be able to bind;
   `Release` removes them. An image the engine cannot look into is not
   prepared. `NewSbx` gives every turn a sandbox of its own for one agent
-  (empty is claude), created from the template, or from sbx's own for the
-  agent when the template is empty, with the mounts as `SandboxBoundary`
+  (empty is claude), using the workload's default template when the caller's
+  template is empty, with the mounts as `SandboxBoundary`
   binds them, the rules for its host ports, and `sbx rm` when the turn
-  ends. `Prepare` refuses an agent sbx has no template for and a machine
-  whose `sbx version` fails, and creates nothing. Without `VCS` the VCS
+  ends. `Prepare` requires a supported agent workload and a successful
+  `sbx version` command. It creates no sandbox. Without `VCS` the VCS
   executables are shadowed on `PATH` and denied by name alone: sbx binds
   directories, not files, so nothing lies over the template's own `git`,
   and the sandbox's user has `sudo` to undo anything done inside the VM.
@@ -1142,10 +1208,10 @@ result, err := session.Run(ctx, request)
 - `Policy` is what the session enforces: the sandbox kind, the environment
   allowlist, the built-in tools the agent is started with (`nil` is all) and
   the MCP servers it may be given, the mounts, `System` (a host session's
-  system paths and the executables of the agents the runner names), `VCS`,
+  system paths and the executables of the agents that run on the host), `VCS`,
   the names shadowed on `PATH`, the `Denied` paths, a container's image or
-  a sandbox's template, `Binds`, and a sandbox's `Agent`, `DaggerEngine`
-  and `HostServers`. It holds names and paths, never a variable's value.
+  a sandbox's template, `Binds`, and a sandbox's `Agent`, `SandboxKit`,
+  `DaggerEngine` and `HostServers`. It holds names and paths, never a variable's value.
   `Reads(path)`, `Writes(path)`, `Runs(path)` and `Allows(tool)` answer for
   one path or tool: the innermost mount decides, a host session's system
   paths add to it, and a denied path, or on the host a hard link to a denied

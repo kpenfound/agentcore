@@ -59,7 +59,7 @@ dagger check
 
 ### Testing rules
 
-- Tests never call the real `claude`, `codex`, `opencode`, `pi`, `docker` or
+- Tests never call the real `claude`, `codex`, `opencode`, `pi`, `agy`, `docker` or
   `sbx`. `agent/agenttest` supplies fake scripts for each, and
   `agenttest.CodexAppServer` makes the test binary itself a fake
   `codex app-server`. Before a session starts, `agent/agentbin.Resolve`

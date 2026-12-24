@@ -106,7 +106,7 @@ func CodexMarker(prefix string) string {
 //
 // The runner's agent list is this one (agent.Agents), so an agent added
 // there is recognized here.
-var AgentExecutables = []string{"claude", "codex", "opencode", "pi", "dagger"}
+var AgentExecutables = []string{"claude", "codex", "opencode", "pi", "dagger", "agy"}
 
 // Proc is a process that looks like an agent session.
 type Proc struct {
