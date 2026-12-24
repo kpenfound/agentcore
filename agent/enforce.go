@@ -88,6 +88,7 @@ func NewContainer(r Runner, image string) Enforcer { return &containerEnforcer{r
 // granted mounts as its workspaces and nothing else of the host, a network
 // policy rule for each host port it is granted and reaches, and removed
 // when the turn ends.
+// AgentAgy uses the workload kit in Runner.AgyKit.
 //
 // Prepare checks the grants and that the sbx CLI answers (`sbx version`).
 // Without VCS, the VCS executables are shadowed on the turn's PATH and
@@ -148,6 +149,8 @@ type Policy struct {
 	// Agent is the agent a sandbox is created for; empty for any other
 	// kind.
 	Agent string
+	// SandboxKit is the workload kit reference for an AgentAgy sandbox.
+	SandboxKit string
 	// DaggerEngine is the Dagger engine a sandbox turn whose profile asks
 	// for it reaches, and HostServers the caller's servers on the host's
 	// loopback it may be allowed to reach.
@@ -201,6 +204,27 @@ func NewPolicy(sandbox string, g Grants) (Policy, error) {
 			return Policy{}, err
 		}
 		p.Binds = set.binds
+	}
+	return p, nil
+}
+
+// NewSbxPolicy checks the grants and workload selection for NewSbx, without
+// contacting the sbx daemon. An empty agent selects AgentClaude.
+func NewSbxPolicy(agent, template, agyKit string, g Grants) (Policy, error) {
+	workload, err := sbxWorkload(agent, agyKit)
+	if err != nil {
+		return Policy{}, err
+	}
+	p, err := NewPolicy(SandboxSbx, g)
+	if err != nil {
+		return Policy{}, err
+	}
+	if agent == "" {
+		agent = AgentClaude
+	}
+	p.Agent, p.Image = agent, template
+	if agent == AgentAgy {
+		p.SandboxKit = workload
 	}
 	return p, nil
 }
@@ -548,11 +572,13 @@ func (e *hostEnforcer) Prepare(ctx context.Context, g Grants) (Session, error) {
 	return &session{grants: g, r: r}, nil
 }
 
-// agentExecutables are the executables of the backends the runner names,
-// where this machine has them.
+// agentExecutables are the local executables of backends that run on the host.
 func (r *Runner) agentExecutables() []Mount {
 	var found []Mount
 	for _, b := range Backends {
+		if b.Name == AgentAgy {
+			continue
+		}
 		path, err := agentbin.Resolve(b.executable(r))
 		if err != nil {
 			continue // a real agent in a test binary: Run refuses it by name
@@ -635,15 +661,11 @@ func (e *sbxEnforcer) Prepare(ctx context.Context, g Grants) (Session, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if SbxTemplates[e.agent] == "" {
-		return nil, fmt.Errorf("%w: sandbox %q has no template for agent %q", ErrUnsupported, SandboxSbx, e.agent)
-	}
 	g = cloneGrants(g)
-	policy, err := NewPolicy(SandboxSbx, g)
+	policy, err := NewSbxPolicy(e.agent, e.template, e.r.AgyKit, g)
 	if err != nil {
 		return nil, err
 	}
-	policy.Image, policy.Agent = e.template, e.agent
 	if err := e.r.sbxVersion(ctx); err != nil {
 		return nil, err
 	}

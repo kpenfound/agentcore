@@ -492,6 +492,7 @@ func TestEveryBackendDeclaresWritableToolsForEveryPlacement(t *testing.T) {
 				AgentClaude:   true,
 				AgentCodex:    p.Sandbox != SandboxClaude,
 				AgentPi:       false,
+				AgentAgy:      false,
 				AgentOpenCode: p.Sandbox != SandboxClaude,
 			}[b.Name]
 			if support.Supported != want {

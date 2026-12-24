@@ -72,6 +72,7 @@ func TestBackendRestrictedCapabilities(t *testing.T) {
 		AgentOpenCode: {Supported: true, FollowUp: true},
 		AgentPi:       {Supported: true, FollowUp: true},
 		AgentDagger:   {},
+		AgentAgy:      {},
 	}
 	for _, b := range Backends {
 		if b.Restricted == nil || *b.Restricted != want[b.Name] {
@@ -90,6 +91,7 @@ func TestBackendCredentials(t *testing.T) {
 		AgentOpenCode: {"ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY", "OPENROUTER_API_KEY", "GROQ_API_KEY", "MISTRAL_API_KEY", "XAI_API_KEY", "DEEPSEEK_API_KEY"},
 		AgentPi:       {"ANTHROPIC_API_KEY", "ANTHROPIC_OAUTH_TOKEN", "OPENAI_API_KEY", "GEMINI_API_KEY", "OPENROUTER_API_KEY", "GROQ_API_KEY", "XAI_API_KEY", "MISTRAL_API_KEY", "DEEPSEEK_API_KEY", "CEREBRAS_API_KEY"},
 		AgentDagger:   {},
+		AgentAgy:      {},
 	}
 	if len(AgentCredentials) != len(Backends) {
 		t.Errorf("AgentCredentials holds %d agents, want the %d backends", len(AgentCredentials), len(Backends))
@@ -114,6 +116,7 @@ func TestBackendProviderEnv(t *testing.T) {
 		AgentOpenCode: {"OPENCODE_*", "ANTHROPIC_*", "OPENAI_*", "GEMINI_*", "GOOGLE_*", "AWS_*", "OPENROUTER_*", "GROQ_*", "MISTRAL_*", "XAI_*", "DEEPSEEK_*", "AZURE_*"},
 		AgentPi:       {"PI_*", "ANTHROPIC_*", "OPENAI_*", "GEMINI_*", "GOOGLE_*", "AWS_*", "OPENROUTER_*", "GROQ_*", "MISTRAL_*", "XAI_*", "DEEPSEEK_*", "AZURE_*", "CEREBRAS_*", "MCP_*"},
 		AgentDagger:   {},
+		AgentAgy:      {},
 	}
 	for _, b := range Backends {
 		if !slices.Equal(b.ProviderEnv, want[b.Name]) {
@@ -141,7 +144,7 @@ func TestBackendArgvMarkers(t *testing.T) {
 // setting selects claude, every agent Agents accepts has a descriptor, and
 // anything else is refused by name.
 func TestBackendFor(t *testing.T) {
-	for agent, want := range map[string]string{"": AgentClaude, AgentClaude: AgentClaude, AgentCodex: AgentCodex, AgentOpenCode: AgentOpenCode, AgentPi: AgentPi, AgentDagger: AgentDagger} {
+	for agent, want := range map[string]string{"": AgentClaude, AgentClaude: AgentClaude, AgentCodex: AgentCodex, AgentOpenCode: AgentOpenCode, AgentPi: AgentPi, AgentDagger: AgentDagger, AgentAgy: AgentAgy} {
 		b, err := backendFor(agent)
 		if err != nil {
 			t.Fatalf("backendFor(%q): %v", agent, err)
@@ -169,8 +172,9 @@ func TestBackendExecutable(t *testing.T) {
 		AgentOpenCode: "/overridden/opencode",
 		AgentPi:       "/overridden/pi",
 		AgentDagger:   "/overridden/dagger",
+		AgentAgy:      "/overridden/agy",
 	}
-	r := &Runner{ClaudeBin: overrides[AgentClaude], CodexBin: overrides[AgentCodex], OpenCodeBin: overrides[AgentOpenCode], PiBin: overrides[AgentPi], DaggerBin: overrides[AgentDagger]}
+	r := &Runner{ClaudeBin: overrides[AgentClaude], CodexBin: overrides[AgentCodex], OpenCodeBin: overrides[AgentOpenCode], PiBin: overrides[AgentPi], DaggerBin: overrides[AgentDagger], AgyBin: overrides[AgentAgy]}
 	for _, b := range Backends {
 		if got := b.executable(&Runner{}); got != b.Name {
 			t.Errorf("executable of %s with nothing configured = %q, want %q", b.Name, got, b.Name)

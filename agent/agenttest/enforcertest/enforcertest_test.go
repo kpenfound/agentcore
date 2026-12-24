@@ -279,8 +279,37 @@ func TestTheFakePolicyIsTheRealOneWithoutItsPlatform(t *testing.T) {
 
 func samePolicy(a, b agent.Policy) bool {
 	return a.Sandbox == b.Sandbox && a.Image == b.Image && a.VCS == b.VCS &&
+		a.SandboxKit == b.SandboxKit &&
 		a.Agent == b.Agent && a.DaggerEngine == b.DaggerEngine && slices.Equal(a.HostServers, b.HostServers) &&
 		slices.Equal(a.Env, b.Env) && slices.Equal(a.Tools, b.Tools) && slices.Equal(a.MCPServers, b.MCPServers) &&
 		slices.Equal(a.Mounts, b.Mounts) && slices.Equal(a.System, b.System) &&
 		slices.Equal(a.DeniedExecutables, b.DeniedExecutables) && slices.Equal(a.Denied, b.Denied) && slices.Equal(a.Binds, b.Binds)
+}
+
+func TestAgyFakeUsesThePreparedSbxWorkload(t *testing.T) {
+	l := newLayout(t)
+	g := l.grants()
+	g.Tools = []string{agent.ToolsAll}
+	sbx := agenttest.Sbx(t, "SESSION_DIR")
+	for _, kit := range []string{"", "./agy-kit"} {
+		r := agent.Runner{SbxBin: sbx, AgyKit: kit}
+		e := &enforcertest.Enforcer{Sandbox: agent.SandboxSbx, SandboxAgent: agent.AgentAgy, AgyKit: kit}
+		real, realErr := agent.NewSbx(r, agent.AgentAgy, "").Prepare(t.Context(), g)
+		fake, fakeErr := e.Prepare(t.Context(), g)
+		if kit == "" {
+			if !errors.Is(realErr, agent.ErrUnsupported) || !errors.Is(fakeErr, agent.ErrUnsupported) {
+				t.Errorf("missing kit: real error = %v, fake error = %v, want ErrUnsupported", realErr, fakeErr)
+			}
+			continue
+		}
+		if realErr != nil || fakeErr != nil {
+			t.Fatalf("prepare: real error = %v, fake error = %v", realErr, fakeErr)
+		}
+		if got, want := fake.Policy(), real.Policy(); got.SandboxKit != kit || !samePolicy(got, want) {
+			t.Errorf("fake policy = %+v, real policy = %+v, want kit %q", got, want, kit)
+		}
+		if _, err := fake.Run(t.Context(), l.request()); err != nil {
+			t.Errorf("fake run: %v", err)
+		}
+	}
 }

@@ -20,6 +20,7 @@ const (
 	AgentOpenCode    = "opencode"
 	AgentPi          = "pi"
 	AgentDagger      = "dagger"
+	AgentAgy         = "agy"
 	SandboxNone      = "none"
 	SandboxClaude    = "claude"
 	SandboxContainer = "container"
@@ -73,7 +74,7 @@ type Profile struct {
 	Confine bool
 	// SandboxImage is the image a SandboxContainer session runs in, and the
 	// template a SandboxSbx session is created from (empty selects the
-	// sbx CLI's own template for the agent, SbxTemplates).
+	// workload's default template).
 	SandboxImage string
 	// SandboxCPUs is the number of virtual CPUs a SandboxSbx session's
 	// sandbox is created with (`sbx create --cpus`). Zero leaves it to sbx.
@@ -114,10 +115,13 @@ func (p Profile) Validate() error {
 	if p.Sandbox != "" && !slices.Contains(Sandboxes, p.Sandbox) {
 		return fmt.Errorf("sandbox %q is not implemented (agent can run %s)", p.Sandbox, strings.Join(Sandboxes, ", "))
 	}
+	if p.Agent == AgentAgy && p.Sandbox != SandboxSbx {
+		return fmt.Errorf("%w: agent %q requires sandbox %q", ErrUnsupported, AgentAgy, SandboxSbx)
+	}
 	if p.Sandbox == SandboxClaude && p.Agent != "" && p.Agent != AgentClaude {
 		return fmt.Errorf("sandbox %q is Claude Code's sandbox and agent %q does not run under it", p.Sandbox, p.Agent)
 	}
-	if p.Sandbox == SandboxSbx && p.Agent != "" && SbxTemplates[p.Agent] == "" {
+	if p.Sandbox == SandboxSbx && p.Agent != "" && p.Agent != AgentAgy && SbxTemplates[p.Agent] == "" {
 		return fmt.Errorf("sandbox %q has no template for agent %q", p.Sandbox, p.Agent)
 	}
 	if p.isolated() && p.Confine {
@@ -161,8 +165,8 @@ func (p Profile) Validate() error {
 
 // SbxTemplates are the sbx CLI's template images, per agent: what a
 // template of the operator's is built on (sbx's own default for `sbx
-// create <agent>` is the image's "-docker" variant). An agent without one
-// cannot run in SandboxSbx.
+// create <agent>` is the image's "-docker" variant). AgentAgy uses the
+// workload kit in Runner.AgyKit.
 var SbxTemplates = map[string]string{
 	AgentClaude:   "docker/sandbox-templates:claude-code",
 	AgentCodex:    "docker/sandbox-templates:codex",

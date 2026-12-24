@@ -105,14 +105,9 @@ func CheckInterrupted(role, dir string, alive func(int) bool) (*Interrupted, boo
 
 // CountTurns counts the turns of a transcript that no final event has
 // closed: claude's assistant messages, codex's "item/completed"
-// notifications, opencode's finished steps or pi's ended turns, whichever
-// the transcript carries. A session takes its turn count from the end of
-// its stream, and three kinds
-// of session never reached one: an interrupted one, a running one the live
-// view is watching, and one whose agent process died from a signal. The
-// turns are counted instead: close enough to say how far the session had
-// got, and not the same number the agent would have reported. A missing or
-// unreadable file is 0.
+// notifications, opencode's finished steps, pi's ended turns or agy's
+// completed response steps. This approximates progress when a session has
+// no final turn count. A missing or unreadable file is 0.
 func CountTurns(path string) int {
 	f, err := os.Open(path)
 	if err != nil {
@@ -132,13 +127,18 @@ func CountTurns(path string) int {
 		// responses on the same connection carry a Method too (or none), but
 		// never this one, so they fall through uncounted.
 		var probe struct {
-			Type   string `json:"type"`
-			Method string `json:"method"`
+			Type    string         `json:"type"`
+			Method  string         `json:"method"`
+			Event   string         `json:"event"`
+			AgyStep *agyStepUpdate `json:"step_update"`
 		}
 		if err := json.Unmarshal(sc.Bytes(), &probe); err != nil {
 			continue
 		}
-		if probe.Type == "assistant" || probe.Method == "item/completed" || probe.Type == "step_finish" || probe.Type == "turn_end" {
+		switch {
+		case probe.Type == "assistant", probe.Method == "item/completed", probe.Type == "step_finish", probe.Type == "turn_end":
+			n++
+		case probe.Event == "step_update" && probe.AgyStep != nil && probe.AgyStep.State == "DONE" && probe.AgyStep.Type == "agent_response":
 			n++
 		}
 	}

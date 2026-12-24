@@ -34,6 +34,8 @@ type Enforcer struct {
 	// SandboxAgent is the agent a sandbox kind is prepared for, as
 	// agent.NewSbx is given it; empty is agent.AgentClaude.
 	SandboxAgent string
+	// AgyKit is the workload kit reference, as in agent.Runner.
+	AgyKit string
 	// PrepareErr, when set, is what Prepare returns: a platform that cannot
 	// enforce the kind returns one that wraps agent.ErrUnsupported.
 	PrepareErr error
@@ -56,24 +58,21 @@ func (e *Enforcer) Prepare(ctx context.Context, g agent.Grants) (agent.Session, 
 	if e.PrepareErr != nil {
 		return nil, e.PrepareErr
 	}
-	policy, err := agent.NewPolicy(e.Sandbox, g)
+	var policy agent.Policy
+	var err error
+	if e.Sandbox == agent.SandboxSbx {
+		policy, err = agent.NewSbxPolicy(e.SandboxAgent, e.Image, e.AgyKit, g)
+	} else {
+		policy, err = agent.NewPolicy(e.Sandbox, g)
+	}
 	if err != nil {
 		return nil, err
 	}
-	switch policy.Sandbox {
-	case agent.SandboxContainer:
+	if policy.Sandbox == agent.SandboxContainer {
 		if e.Image == "" {
 			return nil, fmt.Errorf("%w: a container enforcer needs the image its turns run", agent.ErrUnsupported)
 		}
 		policy.Image = e.Image
-	case agent.SandboxSbx:
-		policy.Image, policy.Agent = e.Image, e.SandboxAgent
-		if policy.Agent == "" {
-			policy.Agent = agent.AgentClaude
-		}
-		if agent.SbxTemplates[policy.Agent] == "" {
-			return nil, fmt.Errorf("%w: sandbox %q has no template for agent %q", agent.ErrUnsupported, agent.SandboxSbx, policy.Agent)
-		}
 	}
 	g.Env, g.Tools, g.Mounts = slices.Clone(g.Env), slices.Clone(g.Tools), slices.Clone(g.Mounts)
 	g.HostServers = slices.Clone(g.HostServers)

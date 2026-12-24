@@ -712,9 +712,9 @@ func TestDaggerProfileValidation(t *testing.T) {
 		}
 	}
 	for _, a := range Agents {
-		if a == AgentPi || a == AgentDagger {
+		if a == AgentPi || a == AgentDagger || a == AgentAgy {
 			if SbxTemplates[a] != "" {
-				t.Errorf("agent %s has an sbx template %q but does not use sbx", a, SbxTemplates[a])
+				t.Errorf("agent %s has unexpected built-in sbx template %q", a, SbxTemplates[a])
 			}
 			continue
 		}

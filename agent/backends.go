@@ -274,6 +274,15 @@ var Backends = []Backend{
 		bin:           func(r *Runner) string { return r.DaggerBin },
 		impl:          daggerBackend{},
 	},
+	{
+		Name:          AgentAgy,
+		Credentials:   []string{},
+		ProviderEnv:   []string{},
+		Restricted:    &RestrictedCapabilities{},
+		WritableTools: supportNowhere(fmt.Sprintf("grant %q for the Antigravity workload", ToolsAll)),
+		bin:           func(r *Runner) string { return r.AgyBin },
+		impl:          agyBackend{},
+	},
 }
 
 // backendFor selects the requested backend's descriptor. An empty name

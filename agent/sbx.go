@@ -244,11 +244,11 @@ func (s *sandbox) create(ctx context.Context) (err error) {
 	if s.req.Profile.SandboxMemory != "" {
 		args = append(args, "--memory", s.req.Profile.SandboxMemory)
 	}
-	agent := s.req.Profile.Agent
-	if agent == "" {
-		agent = AgentClaude
+	workload, err := sbxWorkload(s.req.Profile.Agent, s.r.AgyKit)
+	if err != nil {
+		return err
 	}
-	args = append(args, agent)
+	args = append(args, workload)
 	args = append(args, workspaces...)
 	if out, err := s.r.sbxCommand(ctx, args...).CombinedOutput(); err != nil {
 		if msg := bytes.TrimSpace(out); len(msg) > 0 {
@@ -263,6 +263,23 @@ func (s *sandbox) create(ctx context.Context) (err error) {
 	}
 	s.created = true
 	return nil
+}
+
+func sbxWorkload(agent, agyKit string) (string, error) {
+	switch agent {
+	case "":
+		return AgentClaude, nil
+	case AgentAgy:
+		if strings.TrimSpace(agyKit) == "" || strings.HasPrefix(agyKit, "-") {
+			return "", fmt.Errorf("%w: agent %q needs a workload kit reference in AgyKit", ErrUnsupported, agent)
+		}
+		return agyKit, nil
+	default:
+		if SbxTemplates[agent] == "" {
+			return "", fmt.Errorf("%w: sandbox %q has no template for agent %q", ErrUnsupported, SandboxSbx, agent)
+		}
+		return agent, nil
+	}
 }
 
 // ownPrimary is whether the working directory cannot be the sandbox's
